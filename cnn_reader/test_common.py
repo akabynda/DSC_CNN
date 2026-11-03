@@ -75,10 +75,9 @@ def test_crops_shapes_and_axes_box(tmp_path, monkeypatch):
         assert abs(right - (row["ax_left"] + row["ax_w"]) * row["W"]) <= 2
         assert abs(top - (1 - row["ax_bottom"] - row["ax_h"]) * row["H"]) <= 2
         assert abs(bottom - (1 - row["ax_bottom"]) * row["H"]) <= 2
-        curve, xstrip, ystrip, title = common.crops(ink)
-        assert curve.shape == (256, 1024) and xstrip.shape == (88, 1024)
-        assert ystrip.shape == (512, 160) and title.shape == (56, 1024)
-        assert all(0 <= a.min() and a.max() <= 1 for a in (curve, xstrip, ystrip, title))
+        curve, xstrip, ystrip = common.crops(ink)
+        assert curve.shape == (256, 1024) and xstrip.shape == (88, 1024) and ystrip.shape == (512, 160)
+        assert all(0 <= a.min() and a.max() <= 1 for a in (curve, xstrip, ystrip))
 
 
 def test_metrics_pass_marks_are_inclusive():
@@ -89,3 +88,61 @@ def test_metrics_pass_marks_are_inclusive():
     m = common.metrics(truth, pred)
     assert m["type"] == 0.5 and m["onset_C_pass"] == 1 and m["peak_C_pass"] == 0
     assert m["dH_pass"] == 1 and m["tg_pass"] == 1
+
+
+def dev_01_case(**changes):
+    """The worked example on dev_01: the axes as drawn, °C and mW, 6.4 mg, ticks at 180 and 260 °C, -0.5 and 2.5 mW."""
+    x0, xs, ys, y0 = 161.7, 110.0, 3.797, -1.0
+    g = dict(onset_frac=0.340, peak_frac=0.4428, tg_frac=0.5, area_frac=0.1150, is_step=False, visual_up=False,
+             f_a=(180 - x0) / xs, f_b=(260 - x0) / xs, g_a=(-0.5 - y0) / ys, g_b=(2.5 - y0) / ys)
+    o = dict(x_a=180.0, x_b=260.0, y_a=-0.5, y_b=2.5, M=1.0, K0=0.0, m=6.4, rate=1 / 6, exo_down=0)
+    for k, v in changes.items():
+        (g if k in g else o)[k] = v
+    return pd.DataFrame([g]), pd.DataFrame([o])
+
+
+def test_values_on_dev_01():
+    v = common.values(*dev_01_case()).iloc[0]
+    assert v.onset_C == pytest.approx(199.1)
+    assert v.peak_C == pytest.approx(210.408)
+    assert v.dH == pytest.approx(45.03, abs=0.01)  # 45.04 in dev_01's truth; the inputs here are rounded
+    assert v.type_id == 0  # goes down on an exo-up axis: melting
+
+
+def test_values_on_a_kelvin_axis_without_mass():
+    # Same picture with the axis written in K and W/g: temperatures come out the same, and ΔH has no mass in it
+    g, o = dev_01_case(x_a=453.15, x_b=533.15, K0=273.15, m=1.0)
+    v = common.values(g, o).iloc[0]
+    assert v.onset_C == pytest.approx(199.1)
+    assert v.dH == pytest.approx(0.1150 * 110 * 3.797 / (1 / 6))
+
+
+def test_values_use_the_axis_multiplier():
+    # Ticks written as -0.5 and 2.5 under a "1e-3" on the axis: the span is a thousand times smaller
+    base = common.values(*dev_01_case()).iloc[0]
+    v = common.values(*dev_01_case(M=1e-3)).iloc[0]
+    assert v.dH == pytest.approx(base.dH * 1e-3)
+    assert v.onset_C == pytest.approx(base.onset_C)
+
+
+@pytest.mark.parametrize("is_step,goes_up,exo_down,expected", [
+    (False, True, 0, 1), (False, False, 1, 1),  # with the exo direction: crystallization
+    (False, False, 0, 0), (False, True, 1, 0),  # against it: melting
+    (True, False, 0, 2), (True, True, 1, 2),    # a step: glass transition, whichever way it goes
+])
+def test_values_type_rule(is_step, goes_up, exo_down, expected):
+    v = common.values(*dev_01_case(is_step=is_step, visual_up=goes_up, exo_down=exo_down)).iloc[0]
+    assert v.type_id == expected
+
+
+@pytest.mark.parametrize("changes", [dict(f_a=0.9, f_b=0.1), dict(g_a=0.5, g_b=0.5)])
+def test_values_are_nan_when_ticks_are_found_out_of_order(changes):
+    v = common.values(*dev_01_case(**changes)).iloc[0]
+    assert np.isnan(v.dH)
+
+
+def test_add_oracle_refuses_an_offset_text():
+    d = pd.DataFrame(dict(y_offset_text=["1e-3"], xlim0=[0.0], xlim1=[110.0], x_step=[20.0], ylim0=[0.0], ylim1=[1.0],
+                          y_step=[0.2], units=["C_mW"], mass_mg=[5.0], convention=["exo_up"]))
+    with pytest.raises(ValueError):
+        common.add_oracle(d)

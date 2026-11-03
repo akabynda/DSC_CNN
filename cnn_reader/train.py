@@ -15,7 +15,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from common import DATA, ROOT, crops, load_ink, load_labels, metrics, resize
+from common import DATA, ORACLE_COLUMNS, ROOT, crops, geometry_errors, load_ink, load_labels, metrics, resize
 from models import MODELS, to_numpy_readings
 
 
@@ -23,9 +23,9 @@ def model_input(kind, ink):
     """Network input from a plot's ink array."""
     if kind == "e2e":
         return {"image": torch.from_numpy(resize(ink, 400, 640))[None]}
-    curve, xstrip, ystrip, title = crops(ink)
+    curve, xstrip, ystrip = crops(ink)
     return {"curve": torch.from_numpy(curve)[None], "xstrip": torch.from_numpy(xstrip)[None],
-            "ystrip": torch.from_numpy(ystrip)[None], "title": torch.from_numpy(title)[None]}
+            "ystrip": torch.from_numpy(ystrip)[None]}
 
 
 class Plots(Dataset):
@@ -48,16 +48,21 @@ def to_device(tree, device):
 
 
 @torch.no_grad()
-def predict(model, kind, loader, device):
-    """Benchmark values for every plot in the loader, in order. The loader yields (inputs, targets) or
-    (inputs, readable flags); a plot flagged unreadable gets type_id -1 and NaN values, which count as misses."""
+def predict(model, kind, loader, device, oracle):
+    """Benchmark values for every plot in the loader, in order. oracle holds the VLM's readings of the same plots, in
+    the same order. The loader yields (inputs, targets) or (inputs, readable flags); a plot flagged unreadable gets
+    type_id -1 and NaN values, which count as misses."""
     model.eval()
     decode = MODELS[kind][2]
-    frames = []
+    oracle = oracle[ORACLE_COLUMNS]  # nothing else may reach the decoder
+    frames, done = [], 0
     for inputs, second in loader:
         with torch.autocast("cuda", dtype=torch.float16):
             o = model(to_device(inputs, device))
-        frame = decode(to_numpy_readings(o))
+        readings = to_numpy_readings(o)
+        n = len(next(iter(readings.values())))
+        frame = decode(readings, oracle.iloc[done:done + n])
+        done += n
         if isinstance(second, torch.Tensor):
             unreadable = ~second.numpy()
             frame.loc[unreadable, ["onset_C", "peak_C", "tg_C", "dH"]] = np.nan
@@ -135,8 +140,11 @@ def main():
             for k, v in terms.items():
                 terms_sum[k] = terms_sum.get(k, 0) + v.item()
         n = len(train_loader)
-        m = metrics(val, predict(model, a.kind, val_loader, device))
+        pred = predict(model, a.kind, val_loader, device, val)
+        m = metrics(val, pred)
         s = score_of(m)
+        if a.kind == "struct":
+            m |= geometry_errors(val, pred)
         row = {"epoch": epoch, "seconds": round(time.time() - t0), "loss": total / n, "val_score": s, **m,
                **{f"loss_{k}": v / n for k, v in terms_sum.items()}}
         log.append(row)

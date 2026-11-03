@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 REPO = ROOT.parent / "dsc-read-bench"
 TYPES = ("melting", "crystallization", "glass_transition")
-RATE = 1 / 6  # K/s, 10 K/min: read from the plot titles of this benchmark, fixed in all of its curves
+RATE = 1 / 6  # K/s, 10 K/min: written in the title of every plot of this benchmark
+ORACLE_COLUMNS = ["x_a", "x_b", "y_a", "y_b", "M", "K0", "m", "rate", "exo_down"]  # what the VLM reads (add_oracle)
 
 
 def load_ink(path):
@@ -42,7 +43,7 @@ def pad_to(a, h, w):
 
 
 def crops(ink):
-    """The four views of a plot used by the structured reader."""
+    """The three views of a plot used by the structured reader."""
     left, right, top, bottom = find_axes(ink)
     curve = resize(ink[top + 2:bottom - 1, left + 2:right - 1], 256, 1024)
     # x strip: same column scale as the curve view; rows keep their pixel size
@@ -51,35 +52,91 @@ def crops(ink):
     # y strip: rows on the same scale as the curve view; columns keep their pixel size
     ystrip = resize(ink[top:bottom + 1, :left], 512, left)
     ystrip = pad_to(ystrip, 512, 160)
-    title = pad_to(ink[:top], 56, ink.shape[1])
-    title = resize(title, 56, 1024)
-    return curve, xstrip, ystrip, title
+    return curve, xstrip, ystrip
+
+
+def add_oracle(d):
+    """What a VLM reads off the plot, from the axes the plot was drawn with: tick values, multiplier, units, exo word,
+    mass and heating rate. a and b are the first and last labeled ticks, on y counted from the bottom."""
+    if d.y_offset_text.dropna().astype(str).ne("").any():
+        raise ValueError("a plot has an offset text on its y axis: tick values would differ from what is written")
+    d["x_a"] = np.round(np.ceil(d.xlim0 / d.x_step - 1e-9) * d.x_step, 10)
+    d["x_b"] = np.round(np.floor(d.xlim1 / d.x_step + 1e-9) * d.x_step, 10)
+    d["y_a"] = np.round(np.ceil(d.ylim0 / d.y_step - 1e-9) * d.y_step, 10)
+    d["y_b"] = np.round(np.floor(d.ylim1 / d.y_step + 1e-9) * d.y_step, 10)
+    d["M"] = 1.0
+    d["K0"] = np.where(d.units == "K_Wg", 273.15, 0.0)
+    d["m"] = np.where(d.units == "K_Wg", 1.0, d.mass_mg)
+    d["rate"] = RATE
+    d["exo_down"] = (d.convention == "exo_down").astype(int)
+    return d
+
+
+def add_targets(d):
+    """What the reader should find on the plot: positions and area as fractions of the axes box, shape, way up, ticks.
+    Needs add_oracle's columns and the right answers."""
+    d["type_id"] = d.event.map({t: i for i, t in enumerate(TYPES)})
+    d["yspan"] = d.ylim1 - d.ylim0
+    d["xspan"] = d.xlim1 - d.xlim0
+    for src, dst in (("onset_C", "onset_frac"), ("peak_C", "peak_frac"), ("tg_C", "tg_frac")):
+        d[dst] = (d[src] + d.K0 - d.xlim0) / d.xspan
+    d["area_frac"] = d.dH * d.rate * d.m / (d.xspan * d.yspan)  # area between curve and baseline; mW = W/g x mg
+    d["f_a"], d["f_b"] = (d.x_a - d.xlim0) / d.xspan, (d.x_b - d.xlim0) / d.xspan
+    d["g_a"], d["g_b"] = (d.y_a - d.ylim0) / d.yspan, (d.y_b - d.ylim0) / d.yspan
+    # On the picture: does the event go up? exo_up plots show exo events going up.
+    d["visual_up"] = ((d.event == "crystallization") ^ (d.exo_down == 1)).astype(int)
+    d["is_step"] = (d.event == "glass_transition").astype(int)
+    return d
 
 
 def load_labels(split):
-    d = pd.read_csv(DATA / split / "labels.csv", keep_default_na=True)
-    d["type_id"] = d.event.map({t: i for i, t in enumerate(TYPES)})
-    d["is_K"] = (d.units == "K_Wg").astype(int)
-    d["exo_down"] = (d.convention == "exo_down").astype(int)
-    d["yspan"] = d.ylim1 - d.ylim0
-    d["xspan"] = d.xlim1 - d.xlim0
-    offset = 273.15 * d.is_K
-    for src, dst in (("onset_C", "onset_frac"), ("peak_C", "peak_frac"), ("tg_C", "tg_frac")):
-        d[dst] = (d[src] + offset - d.xlim0) / d.xspan
-    # Area between curve and baseline as a fraction of the axes box. mW = W/g x mg.
-    area = d.dH * RATE * np.where(d.is_K == 1, 1.0, d.mass_mg)
-    d["area_frac"] = area / (d.xspan * d.yspan)
-    # On the picture: does the event go up? exo_up plots show exo events going up.
-    goes_up_in_exo_up = d.event == "crystallization"
-    d["visual_up"] = (goes_up_in_exo_up ^ (d.exo_down == 1)).astype(int)
-    d["is_step"] = (d.event == "glass_transition").astype(int)
-    return d
+    return add_targets(add_oracle(pd.read_csv(DATA / split / "labels.csv")))
 
 
 def type_from_logic(is_step, visual_up, exo_down):
     """Event type from what the plot shows. Direction follows from the type. Arrays of 0/1, returns type ids."""
     exo = visual_up ^ exo_down
     return np.where(is_step, 2, np.where(exo, 1, 0))
+
+
+def values(g, oracle):
+    """Benchmark values from what a reader found (frame g) and what a VLM read (frame oracle), row by row.
+
+    xspan = (x_b - x_a) / (f_b - f_a), xlim0 = x_a - f_a xspan, yspan = M (y_b - y_a) / (g_b - g_a)
+    T = xlim0 + frac xspan - K0, ΔH = area xspan yspan / (rate m)
+    Ticks found in the wrong order or at one place give NaN, which counts as a miss.
+    """
+    o = oracle.reset_index(drop=True)
+    g = g.reset_index(drop=True)
+    x_gap = (g.f_b - g.f_a).where(g.f_b > g.f_a)
+    y_gap = (g.g_b - g.g_a).where(g.g_b > g.g_a)
+    xspan = (o.x_b - o.x_a) / x_gap
+    xlim0 = o.x_a - g.f_a * xspan
+    yspan = o.M * (o.y_b - o.y_a) / y_gap
+    return pd.DataFrame({
+        "type_id": type_from_logic(g.is_step.to_numpy(dtype=bool), g.visual_up.to_numpy(dtype=bool),
+                                   o.exo_down.to_numpy(dtype=bool)),
+        "onset_C": xlim0 + g.onset_frac * xspan - o.K0,
+        "peak_C": xlim0 + g.peak_frac * xspan - o.K0,
+        "tg_C": xlim0 + g.tg_frac * xspan - o.K0,
+        "dH": g.area_frac * xspan * yspan / (o.rate * o.m)})
+
+
+def geometry_errors(truth, pred):
+    """Errors of a reader's own outputs: positions in % of the box, area as median |error| in %."""
+    t = truth.reset_index(drop=True)
+    p = pred.reset_index(drop=True)
+    peak = t.is_step == 0
+    out = {}
+    for q, mask in (("onset_frac", peak), ("peak_frac", peak), ("tg_frac", ~peak), ("f_a", None), ("f_b", None),
+                    ("g_a", None), ("g_b", None)):
+        e = (p[q] - t[q]).abs() if mask is None else (p[q] - t[q])[mask].abs()
+        out[q + "_mae_pct"] = float(100 * e.mean())
+        out[q + "_max_pct"] = float(100 * e.max())
+    out["area_medape"] = float((100 * (p.area_frac - t.area_frac) / t.area_frac)[peak].abs().median())
+    out["shape_acc"] = float((p.is_step.astype(int) == t.is_step).mean())
+    out["way_up_acc"] = float((p.visual_up.astype(int) == t.visual_up)[peak].mean())
+    return out
 
 
 def metrics(truth, pred):

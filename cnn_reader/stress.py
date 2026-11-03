@@ -13,11 +13,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from common import DATA, REPO, ROOT, TYPES
+from common import DATA, REPO, ROOT, add_oracle, add_targets
 
 sys.path.insert(0, str(REPO))
 import generator  # noqa: E402
 import render  # noqa: E402
+import gen_data  # noqa: E402
 from gen_data import factors  # noqa: E402
 
 FIRST_SEED = 4_000_000
@@ -97,6 +98,7 @@ def make_curve_shifted(f, seed, opts):
 
 def make_one(job):
     name, seed = job
+    render.plt.close = gen_data._capture_close  # keeps the axes of the plot that draw_variant closes
     opts = SCENARIOS[name]
     f = factors(seed)
     c = make_curve_shifted(f, seed, opts)
@@ -112,9 +114,11 @@ def make_one(job):
         Image.open(path).convert("RGB").save(path.with_suffix(".jpg"), quality=opts["jpeg"])
         path.unlink()
         rel = rel.with_suffix(".jpg")
-    t = c["truth"]
+    t, a = c["truth"], gen_data._captured
     return dict(seed=seed, path=rel.as_posix(), **f, mass_mg=mass, onset_C=t["onset_C"], peak_C=t["peak_C"],
-                dH=t["enthalpy_J_per_g"], tg_C=t["tg_mid_C"], type_id=TYPES.index(f["event"]))
+                dH=t["enthalpy_J_per_g"], tg_C=t["tg_mid_C"], xlim0=a["xlim"][0], xlim1=a["xlim"][1],
+                ylim0=a["ylim"][0], ylim1=a["ylim"][1], x_step=a["x_step"], y_step=a["y_step"],
+                y_offset_text=a["y_offset_text"])
 
 
 def generate(n, workers):
@@ -129,32 +133,20 @@ def generate(n, workers):
 
 
 def evaluate(runs):
-    import torch
-    from torch.utils.data import DataLoader
+    from common import geometry_errors
+    from evaluate import predict_paths, rates_with_intervals
 
-    from benchmark import wilson
-    from common import metrics
-    from readers import Images, load_run
-    from train import predict
-
-    device = torch.device("cuda")
     rows = []
     for run in runs:
-        model, kind = load_run(run, device)
         for name in SCENARIOS:
-            d = pd.read_csv(DATA / "stress" / name / "labels.csv")
-            ds = Images([DATA / p for p in d.path], kind)
-            loader = DataLoader(ds, 64, num_workers=10, persistent_workers=False, collate_fn=ds.collate)
-            p = predict(model, kind, loader, device)
-            m = metrics(d, p)
-            n_peak, n_glass = int((d.type_id != 2).sum()), int((d.type_id == 2).sum())
-            row = {"run": run, "scenario": name, "n": len(d), "failed_to_read": int(p.onset_C.isna().sum()), **m}
-            for key, nq in (("type", len(d)), ("onset_C_pass", n_peak), ("peak_C_pass", n_peak), ("dH_pass", n_peak),
-                            ("tg_pass", n_glass)):
-                lo, hi = wilson(round(m[key] * nq), nq)
-                row[key + "_ci"] = f"{100 * lo:.1f}-{100 * hi:.1f}"
+            d = add_targets(add_oracle(pd.read_csv(DATA / "stress" / name / "labels.csv")))
+            pred = predict_paths(run, [DATA / p for p in d.path], d)
+            read = pred.onset_C.notna()
+            geometry = geometry_errors(d[read], pred[read]) if "f_a" in pred and read.any() else {}
+            row = {"run": run, "scenario": name, "n": len(d), "unreadable": int((pred.type_id == -1).sum()),
+                   **rates_with_intervals(d, pred), **geometry}
             rows.append(row)
-            print(run, name, {k: round(v, 3) for k, v in m.items() if k.endswith("pass") or k == "type"}, flush=True)
+            print(run, name, {k: round(v, 3) for k, v in row.items() if k.endswith("pass") or k == "type"}, flush=True)
     out = ROOT / "runs" / "stress_results.csv"
     tmp = out.with_suffix(".tmp")
     pd.DataFrame(rows).to_csv(tmp, index=False)

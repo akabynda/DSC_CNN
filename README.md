@@ -16,25 +16,34 @@ Readers take a PNG of a DSC plot and return the values of [dsc-read-bench](https
 
 `cnn_reader/check_render.py` compares re-rendered dev curves with the benchmark's PNGs pixel by pixel.
 
+## What is found and what is read
+
+The reader finds on the picture: `onset_x`, `peak_x`, `tg_x` (`*_frac` in the code) and `area` (`area_frac`) as fractions of the axes box, `shape` (`is_step`), `goes_up` (`visual_up`), and the positions of the first and last labeled ticks `f_a`, `f_b` on x and `g_a`, `g_b` on y, as fractions of the box, y counted from the bottom.
+
+A VLM reads what is written: tick values `x_a`, `x_b`, `y_a`, `y_b`, axis multiplier `M`, units, exo word, sample mass, heating rate. These readings are not produced by a VLM here: `common.add_oracle` takes them from the axes the plot was drawn with, so they carry no reading errors. No plot of the val split has an offset text, so `M` = 1 throughout; `add_oracle` stops on a plot that has one.
+
+Formulas, in `common.values`:
+
+- xspan = (x_b - x_a) / (f_b - f_a); xlim0 = x_a - f_a xspan; yspan = M (y_b - y_a) / (g_b - g_a).
+- T = xlim0 + frac xspan - K0, with K0 = 273.15 on a K axis and 0 on a °C axis.
+- ΔH = area xspan yspan / (rate m), with rate in K/s, and m the mass in mg on a mW axis and 1 on a W/g axis.
+- Type: glass transition if `shape` is a step; crystallization if `goes_up` = (exo is up); melting otherwise. Direction: exo for crystallization, otherwise endo.
+- Ticks found in the wrong order give NaN, which counts as a miss.
+
 ## Readers
 
-- `e2e`: CNN from the whole picture (400 x 640) to all values.
-- `struct`: `find_axes` locates the axes box from the spine lines. Separate CNNs read the x strip (first and last tick: digits and positions, temperature unit), the y strip (tick step class, tick spacing, exo direction, heat-flow unit), the title (sample mass digits) and the plot area (soft-argmax positions of onset, peak and Tg, as in Schmidt et al. 2019; area as a fraction of the axes box; step or peak; up or down).
-- `classical_whole`: PCA of the downscaled picture, then gradient boosting.
-- `classical_trace`: curve digitized from the pixels, then gradient boosting; axis numbers from `struct`'s strip readers.
+Input to all readers is ink = 1 - min(R, G, B). `common.find_axes` locates the axes box from the spine lines; a plot without top and right spines is unreadable for readers that use it.
 
-`struct` values, with `f` a fraction of the axes box:
-
-- T = xlim0 + f x xspan, minus 273.15 if the axis is in K; xlim0 and xspan follow from the two read ticks.
-- yspan = tick step / tick spacing as a fraction of the axis.
-- ΔH = area fraction x xspan x yspan / rate, divided by the sample mass if the axis is in mW; rate = 10 K/min as in every benchmark title.
-- Type: a step is a glass transition; otherwise exo = (peak goes up) XOR (axis says exo down).
-
-Input to all readers is ink = 1 - min(R, G, B). Tick step classes are {1, 2, 2.5, 5} x 10^n.
+- `struct`: separate CNNs on the plot area (soft-argmax positions, as in Schmidt et al. 2019; area, shape, way up) and on the x and y strips (tick positions). The strips include the tick labels, which tell labeled ticks from minor ones.
+- `classical_trace`: gradient boosting on the curve digitized from the pixels, and on PCA components of the strips for the ticks.
+- `classical_whole`: gradient boosting on PCA components of the whole downscaled picture.
+- `e2e`: reference that takes nothing from a VLM: a CNN from the whole picture (400 x 640) to temperatures, ΔH and type.
 
 ## Scoring
 
-`cnn_reader/benchmark.py` builds each reply in the benchmark's answer format and scores it with its `score.score_reply`, after `score.load_curves` checks `SHA256SUMS`. Pass marks: 2 K for temperatures, 10 % for ΔH. A value not read counts as a fail. The unit of analysis is one curve. Intervals are Wilson 95 %. Comparisons with the benchmark's vision readers use the exact McNemar test on the same curves, Holm-corrected over all comparisons of one evaluation.
+`cnn_reader/benchmark.py` builds each reply in the benchmark's answer format and scores it with its `score.score_reply`, after `score.load_curves` checks `SHA256SUMS`. Pass marks: 2 K for temperatures, 10 % for ΔH. A value not read counts as a fail. The unit of analysis is one curve. Intervals are Wilson 95 %. Comparisons with the benchmark's vision readers use the exact McNemar test on the same curves, Holm-corrected over all comparisons of one evaluation. Those readers read the axes themselves, unlike `struct` and `classical_*`.
+
+For the test set, `evaluate.test_oracle` redraws each plot from its seed to get its axes and compares it with the committed PNG. `geometry_errors` reports the reader's own outputs separately from the values.
 
 ## Stress scenarios
 
@@ -50,14 +59,14 @@ python -X utf8 check_render.py
 python -X utf8 gen_data.py val 10000
 python -X utf8 gen_data.py synth 10000
 python -X utf8 gen_data.py train 100000
-python -X utf8 train.py e2e --name e2e
-python -X utf8 train.py struct --name struct
-python -X utf8 classical.py whole --n-train 20000
-python -X utf8 classical.py trace --n-train 30000 --cnn-run struct
-python -X utf8 evaluate.py synth e2e struct classical_whole classical_trace
-python -X utf8 evaluate.py test e2e struct classical_whole classical_trace
+python -X utf8 train.py struct --epochs 6 --workers 6 --name struct
+python -X utf8 train.py e2e --epochs 8 --workers 6 --name e2e
+python -X utf8 classical.py whole
+python -X utf8 classical.py trace
+python -X utf8 evaluate.py synth struct e2e classical_whole classical_trace
+python -X utf8 evaluate.py test struct e2e classical_whole classical_trace
 python -X utf8 stress.py generate
-python -X utf8 stress.py evaluate e2e struct
+python -X utf8 stress.py evaluate struct e2e classical_trace
 ```
 
 `gen_data.py`, `train.py` and `classical.py` fix their seeds; `train.py` stores its arguments and versions in `runs/<name>/config.json`. `papers/`, `cnn_reader/data/` and `cnn_reader/runs/` are not tracked.

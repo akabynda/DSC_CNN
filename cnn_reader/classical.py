@@ -1,17 +1,15 @@
-"""Readers without a deep curve model: gradient boosting, fixed seeds.
+"""Readers without a neural network: gradient boosting with fixed seeds. They find the same things as StructNet, and
+common.values combines them with the VLM's readings the same way.
 
-whole: PCA of the whole downscaled picture -> boosting on the values. It has to read the axes from those components.
-trace: the curve digitized from the pixels -> boosting on its position, area and shape; the numbers on the axes
-       and in the title still come from a trained StructNet's strip readers, so this one is a hybrid.
+whole: PCA of the whole downscaled picture -> everything.
+trace: the curve digitized from the pixels -> event position, area, shape, way up; PCA of the axis strips -> ticks.
 
-Usage: python -X utf8 classical.py whole --n-train 20000
-       python -X utf8 classical.py trace --n-train 30000 --cnn-run NAME
+Usage: python -X utf8 classical.py whole|trace [--n-train 30000]
 Writes runs/classical_<kind>/model.joblib and prints validation metrics.
 """
 import argparse
 import os
 from multiprocessing import Pool
-from pathlib import Path
 
 import joblib
 import numpy as np
@@ -19,11 +17,11 @@ import pandas as pd
 from sklearn.decomposition import PCA
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 
-from common import ROOT, crops, DATA, load_ink, load_labels, metrics, resize
-from models import LOG_AREA_CENTER, decode_struct, to_numpy_readings
+from common import DATA, ORACLE_COLUMNS, ROOT, crops, geometry_errors, load_ink, load_labels, metrics, resize, values
 
 N_BINS = 128
-TRACE_FIELDS = ("onset_frac", "peak_frac", "tg_frac", "log_area")
+CURVE_TARGETS = ("onset_frac", "peak_frac", "tg_frac", "log_area")
+TICK_TARGETS = ("f_a", "f_b", "g_a", "g_b")
 
 
 def trace_features(curve_view, n_bins=N_BINS):
@@ -56,8 +54,13 @@ def whole_pixels(path):
     return resize(load_ink(path), 100, 160).ravel()
 
 
-def trace_of_file(path):
-    return trace_features(crops(load_ink(path))[0])
+def trace_and_strips(path):
+    """Digitized curve, then both axis strips downscaled. All NaN if the axes box or the curve is not found."""
+    try:
+        curve, xstrip, ystrip = crops(load_ink(path))
+        return np.concatenate([trace_features(curve), resize(xstrip, 22, 512).ravel(), resize(ystrip, 256, 40).ravel()])
+    except ValueError:
+        return np.full(2 * N_BINS + 22 * 512 + 256 * 40, np.nan, dtype=np.float32)
 
 
 def features(paths, fn, workers=14):
@@ -73,85 +76,75 @@ def clf(seed):
     return HistGradientBoostingClassifier(max_iter=200, learning_rate=0.1, random_state=seed)
 
 
-def fit_whole(d, seed):
-    x = features([DATA / p for p in d.path], whole_pixels)
-    pca = PCA(200, svd_solver="randomized", random_state=seed).fit(x)
-    z = pca.transform(x)
+def fit_targets(d):
     peak = (d.is_step == 0).to_numpy()
-    return {"pca": pca, "type": clf(seed).fit(z, d.type_id),
-            "onset_C": reg(seed).fit(z[peak], d.onset_C[peak]), "peak_C": reg(seed).fit(z[peak], d.peak_C[peak]),
-            "log_dH": reg(seed).fit(z[peak], np.log10(d.dH[peak])), "tg_C": reg(seed).fit(z[~peak], d.tg_C[~peak])}
+    return {"onset_frac": (d.onset_frac, peak), "peak_frac": (d.peak_frac, peak), "tg_frac": (d.tg_frac, ~peak),
+            "log_area": (np.log10(d.area_frac), peak)}
 
 
-def predict_whole(models, paths):
-    z = models["pca"].transform(features(paths, whole_pixels))
-    return pd.DataFrame({"type_id": models["type"].predict(z), "onset_C": models["onset_C"].predict(z),
-                         "peak_C": models["peak_C"].predict(z), "tg_C": models["tg_C"].predict(z),
-                         "dH": 10.0 ** models["log_dH"].predict(z)})
+def fit_on(d, curve_x, tick_x, seed):
+    """One boosted model per output. Position and area models only see the events that have them."""
+    models = {k: reg(seed).fit(curve_x[m], y[m]) for k, (y, m) in fit_targets(d).items()}
+    models["is_step"] = clf(seed).fit(curve_x, d.is_step)
+    models["visual_up"] = clf(seed).fit(curve_x[(d.is_step == 0).to_numpy()], d.visual_up[d.is_step == 0])
+    for k in TICK_TARGETS:
+        models[k] = reg(seed).fit(tick_x, d[k])
+    return models
+
+
+def predict_on(models, curve_x, tick_x, oracle):
+    g = {k: models[k].predict(curve_x) for k in ("onset_frac", "peak_frac", "tg_frac")}
+    g["area_frac"] = 10.0 ** models["log_area"].predict(curve_x)
+    g["is_step"] = models["is_step"].predict(curve_x).astype(bool)
+    g["visual_up"] = models["visual_up"].predict(curve_x).astype(bool)
+    for k in TICK_TARGETS:
+        g[k] = models[k].predict(tick_x)
+    g = pd.DataFrame(g)
+    return pd.concat([values(g, oracle[ORACLE_COLUMNS]), g], axis=1)
+
+
+def fit_whole(d, seed):
+    pca = PCA(200, svd_solver="randomized", random_state=seed).fit(features([DATA / p for p in d.path], whole_pixels))
+    z = pca.transform(features([DATA / p for p in d.path], whole_pixels))
+    return {"pca": pca, **fit_on(d, z, z, seed)}
 
 
 def fit_trace(d, seed):
-    x = features([DATA / p for p in d.path], trace_of_file)
-    peak = (d.is_step == 0).to_numpy()
-    return {"is_step": clf(seed).fit(x, d.is_step), "visual_up": clf(seed).fit(x, d.visual_up),
-            "onset_frac": reg(seed).fit(x[peak], d.onset_frac[peak]), "peak_frac": reg(seed).fit(x[peak], d.peak_frac[peak]),
-            "log_area": reg(seed).fit(x[peak], np.log10(d.area_frac[peak])), "tg_frac": reg(seed).fit(x[~peak], d.tg_frac[~peak])}
+    x = features([DATA / p for p in d.path], trace_and_strips)
+    pca = PCA(64, svd_solver="randomized", random_state=seed).fit(x[:, 2 * N_BINS:])
+    return {"strip_pca": pca, **fit_on(d, x[:, :2 * N_BINS], pca.transform(x[:, 2 * N_BINS:]), seed)}
 
 
-def strip_readings(cnn_run, paths):
-    """All of StructNet's readings for these plots, as numpy arrays."""
-    import torch
-    from torch.utils.data import DataLoader
-
-    from readers import Images, load_run
-    from train import to_device
-
-    device = torch.device("cuda")
-    model, kind = load_run(cnn_run, device)
-    ds = Images(paths, kind)
-    out = []
-    with torch.no_grad():
-        for inputs, _ in DataLoader(ds, 64, num_workers=8, collate_fn=ds.collate):
-            with torch.autocast("cuda", dtype=torch.float16):
-                out.append(to_numpy_readings(model(to_device(inputs, device))))
-    return {k: np.concatenate([o[k] for o in out]) for k in out[0]}
-
-
-def predict_trace(models, cnn_run, paths):
-    x = features(paths, trace_of_file)
-    r = strip_readings(cnn_run, paths)
-    for k in TRACE_FIELDS:
-        r[k] = models[k].predict(x)
-    r["log_area"] = r["log_area"] - LOG_AREA_CENTER  # decode_struct adds the center back
-    # decode_struct reads these two as logits: positive means yes
-    r["is_step"] = models["is_step"].predict(x).astype(float) * 2 - 1
-    r["visual_up"] = models["visual_up"].predict(x).astype(float) * 2 - 1
-    return decode_struct(r)
+def predict_paths(models, paths, oracle):
+    """Benchmark values for image files, in order. A plot whose axes box was not found gets NaN and type_id -1."""
+    if "pca" in models:
+        z = models["pca"].transform(features(paths, whole_pixels))
+        return predict_on(models, z, z, oracle)
+    x = features(paths, trace_and_strips)
+    readable = np.isfinite(x).all(axis=1)
+    strips = models["strip_pca"].transform(np.nan_to_num(x[:, 2 * N_BINS:]))
+    out = predict_on(models, x[:, :2 * N_BINS], strips, oracle)
+    out.loc[~readable, ["onset_C", "peak_C", "tg_C", "dH"]] = np.nan
+    out.loc[~readable, "type_id"] = -1
+    return out
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("kind", choices=("whole", "trace"))
-    ap.add_argument("--n-train", type=int, default=20000)
+    ap.add_argument("--n-train", type=int, default=30000)
     ap.add_argument("--n-val", type=int, default=3000)
-    ap.add_argument("--cnn-run")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     train, val = load_labels("train").iloc[:a.n_train], load_labels("val").iloc[:a.n_val]
-    paths = [DATA / p for p in val.path]
-    if a.kind == "whole":
-        models = fit_whole(train, a.seed)
-        pred = predict_whole(models, paths)
-    else:
-        models = fit_trace(train, a.seed)
-        models["cnn_run"] = a.cnn_run
-        pred = predict_trace(models, a.cnn_run, paths)
+    models = (fit_whole if a.kind == "whole" else fit_trace)(train, a.seed)
     run = ROOT / "runs" / f"classical_{a.kind}"
     run.mkdir(parents=True, exist_ok=True)
     tmp = run / "model.tmp"
     joblib.dump(models, tmp)
     os.replace(tmp, run / "model.joblib")
-    print(a.kind, {k: round(v, 3) for k, v in metrics(val, pred).items()})
+    pred = predict_paths(models, [DATA / p for p in val.path], val)
+    print(a.kind, {k: round(v, 3) for k, v in {**metrics(val, pred), **geometry_errors(val, pred)}.items()}, flush=True)
 
 
 if __name__ == "__main__":

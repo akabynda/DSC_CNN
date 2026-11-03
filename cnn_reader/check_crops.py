@@ -24,11 +24,10 @@ print("offset text present:", d.y_offset_text.notna().sum(), "y_step values:", s
 panels = []
 for style in ("plain", "printout", "report"):
     r = d[d["style"] == style].iloc[0]
-    c, x, y, t = crops(load_ink(DATA / r.path))
-    canvas = np.ones((512 + 88 + 56 + 20, 160 + 1024 + 10))
-    canvas[0:56, 170:1194] = 1 - t
-    canvas[66:66 + 256, 170:1194] = 1 - c
-    canvas[332:332 + 88, 170:1194] = 1 - x
+    c, x, y = crops(load_ink(DATA / r.path))
+    canvas = np.ones((512 + 20, 160 + 1024 + 10))
+    canvas[0:256, 170:1194] = 1 - c
+    canvas[266:266 + 88, 170:1194] = 1 - x
     canvas[0:512, 0:160] = 1 - y
     panels.append(canvas)
 Image.fromarray((np.vstack(panels) * 255).astype(np.uint8)).save(ROOT / "crops_preview.png")

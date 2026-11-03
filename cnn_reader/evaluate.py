@@ -4,38 +4,46 @@ Usage: python -X utf8 evaluate.py synth RUN [RUN ...]    pass rates on the 10,00
        python -X utf8 evaluate.py test RUN [RUN ...]     the benchmark's 108 curves, side by side with its saved readers
 
 RUN is a run folder with best.pt, or classical_whole, or classical_trace.
+The VLM's readings are taken as known and right (common.add_oracle): these results are an upper bound for a real VLM.
 Writes runs/synth_results.csv, or runs/test_table.csv and runs/test_comparison.csv, and each run's raw replies
 to runs/<RUN>/test_replies/.
 """
 import argparse
+import json
 import os
+import sys
+import tempfile
+from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
 import torch
+from PIL import Image
 from torch.utils.data import DataLoader
 
 import benchmark as bm
 import classical
-from common import DATA, ROOT, load_labels, metrics
+import gen_data
+from common import DATA, ROOT, add_oracle, geometry_errors, load_labels, metrics
 from readers import Images, load_run
 from train import predict
+
+sys.path.insert(0, str(bm.REPO))
+import render  # noqa: E402
+from generator import make_curve  # noqa: E402
 
 KNOBS = ("noise", "baseline", "event", "convention", "units", "style")
 
 
-def predict_paths(run, paths):
+def predict_paths(run, paths, oracle):
     """Benchmark values for image files, in order."""
     if run in ("classical_whole", "classical_trace"):
-        models = joblib.load(ROOT / "runs" / run / "model.joblib")
-        if run == "classical_whole":
-            return classical.predict_whole(models, paths)
-        return classical.predict_trace(models, models["cnn_run"], paths)
+        return classical.predict_paths(joblib.load(ROOT / "runs" / run / "model.joblib"), paths, oracle)
     device = torch.device("cuda")
     model, kind = load_run(run, device)
     ds = Images(paths, kind)
-    return predict(model, kind, DataLoader(ds, 64, num_workers=10, collate_fn=ds.collate), device)
+    return predict(model, kind, DataLoader(ds, 64, num_workers=10, collate_fn=ds.collate), device, oracle)
 
 
 def save_csv(frame, path):
@@ -51,15 +59,8 @@ def rates_with_intervals(truth, pred):
     for key, n in (("type", len(truth)), ("onset_C_pass", n_peak), ("peak_C_pass", n_peak), ("dH_pass", n_peak),
                    ("tg_pass", n_glass)):
         if n:
-            lo, hi = bm.wilson(round(m[key] * n), n)
-            m[key + "_lo"], m[key + "_hi"] = lo, hi
+            m[key + "_lo"], m[key + "_hi"] = bm.wilson(round(m[key] * n), n)
     return m
-
-
-def rates_safe(truth, pred):
-    """Pass rates for a subset that may hold only peaks or only glass transitions: the absent quantities become NaN."""
-    with np.errstate(all="ignore"):
-        return rates_with_intervals(truth, pred)
 
 
 def evaluate_synth(runs):
@@ -67,22 +68,53 @@ def evaluate_synth(runs):
     paths = [DATA / p for p in d.path]
     rows = []
     for run in runs:
-        pred = predict_paths(run, paths)
-        rows.append({"run": run, "knob": "all", "level": "all", "n": len(d), **rates_safe(d, pred)})
-        print(run, {k: round(v, 4) for k, v in rows[-1].items() if k.endswith("pass") or k == "type"}, flush=True)
+        pred = predict_paths(run, paths, d)
+        geometry = geometry_errors(d, pred) if "f_a" in pred else {}
+        rows.append({"run": run, "knob": "all", "level": "all", "n": len(d), **rates_with_intervals(d, pred), **geometry})
+        print(run, {k: round(v, 4) for k, v in rows[-1].items() if isinstance(v, float) and not k.endswith(("_lo", "_hi"))},
+              flush=True)
         for knob in KNOBS:
             for level, idx in d.groupby(knob).groups.items():
                 rows.append({"run": run, "knob": knob, "level": level, "n": len(idx),
-                             **rates_safe(d.loc[idx], pred.loc[idx])})
+                             **rates_with_intervals(d.loc[idx], pred.loc[idx])})
     save_csv(pd.DataFrame(rows), ROOT / "runs" / "synth_results.csv")
+
+
+def test_oracle():
+    """The VLM's readings of the 108 test plots: each plot is drawn again from its seed to get its axes, and must match
+    the committed picture. Only metadata goes in; the right answers are read by the scorer alone."""
+    render.plt.close = gen_data._capture_close
+    rows, differing = [], []
+    for name, png in bm.test_png_paths().items():
+        m = json.loads((bm.TEST_DIR / f"{name}.meta.json").read_text(encoding="utf-8"))
+        c = make_curve(m["noise"], m["baseline"], m["event"], m["seed"])
+        T, y, tl, yl = render.convert(c, m["convention"], m["units"], m["sample_mass_mg"])
+        title = f"Sample mass {m['sample_mass_mg']} mg, heating rate {m['heating_rate_K_per_min']:g} K/min"
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "x.png"
+            render.draw(T, y, tl, yl, m["convention"], m["style"], title, out)
+            drawn = np.asarray(Image.open(out).convert("RGB"), dtype=int)
+        committed = np.asarray(Image.open(png).convert("RGB"), dtype=int)
+        if drawn.shape != committed.shape:
+            raise ValueError(f"{name}: a redrawn plot has another size than the committed one")
+        differing.append(float((np.abs(drawn - committed).max(axis=2) > 0).mean()))
+        c = gen_data._captured
+        rows.append(dict(name=name, xlim0=c["xlim"][0], xlim1=c["xlim"][1], ylim0=c["ylim"][0], ylim1=c["ylim"][1],
+                         x_step=c["x_step"], y_step=c["y_step"], y_offset_text=c["y_offset_text"], units=m["units"],
+                         convention=m["convention"], mass_mg=m["sample_mass_mg"]))
+    print(f"redrawn test plots: most differing share of pixels {max(differing):.6f}", flush=True)
+    return add_oracle(pd.DataFrame(rows))
 
 
 def evaluate_test(runs):
     images = bm.test_png_paths()
+    oracle = test_oracle()
+    if oracle.name.tolist() != list(images):
+        raise ValueError("the readings and the images are in different orders")
     saved_curves, saved_errors = bm.saved_readers()
     all_curves, all_errors = [saved_curves], [saved_errors]
     for run in runs:
-        pred = predict_paths(run, list(images.values()))
+        pred = predict_paths(run, list(images.values()), oracle)
         replies = {name: bm.reply_text(row) for name, row in zip(images, pred.itertuples())}
         folder = ROOT / "runs" / run / "test_replies"
         folder.mkdir(parents=True, exist_ok=True)

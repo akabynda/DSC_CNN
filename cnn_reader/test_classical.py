@@ -1,8 +1,11 @@
-"""The digitizer on drawings whose answer is known."""
+"""The digitizer on drawings whose answer is known, and the boosted readers end to end on rendered plots."""
 import numpy as np
+import pandas as pd
 import pytest
 
 import classical
+import common
+import gen_data
 
 
 def line_image(rows_of_column, h=100, w=200, thick=1):
@@ -43,3 +46,28 @@ def test_margins_take_the_nearest_value_instead_of_zero():
 def test_empty_view_is_an_error():
     with pytest.raises(ValueError):
         classical.trace_features(np.zeros((10, 10), dtype=np.float32))
+
+
+def test_fit_and_predict_recover_the_training_plots(tmp_path, monkeypatch):
+    """Both readers on a small rendered set: the whole chain runs, and on plots it was fitted on the values are close."""
+    monkeypatch.setattr(gen_data, "ROOT", tmp_path)
+    monkeypatch.setattr(classical, "DATA", tmp_path / "data")
+    monkeypatch.setattr(classical, "features", lambda paths, fn, workers=1: np.stack([fn(p) for p in paths]))
+    monkeypatch.setattr(classical, "reg", lambda seed: classical.HistGradientBoostingRegressor(
+        max_iter=30, min_samples_leaf=2, random_state=seed))
+    monkeypatch.setattr(classical, "clf", lambda seed: classical.HistGradientBoostingClassifier(
+        max_iter=20, min_samples_leaf=2, random_state=seed))
+    monkeypatch.setattr(classical, "PCA", lambda n, **kw: classical_pca(n, **kw))
+    rows = [gen_data.make_one(("t", 7000 + i)) for i in range(40)]
+    d = common.add_targets(common.add_oracle(pd.DataFrame(rows)))
+    paths = [tmp_path / "data" / p for p in d.path]
+    for fit in (classical.fit_whole, classical.fit_trace):
+        pred = classical.predict_paths(fit(d, 0), paths, d)
+        assert len(pred) == len(d) and pred.dH[d.is_step == 0].notna().mean() > 0.9
+        # A sanity bound on fitted plots, not a measure of skill: the event is within 30 K
+        assert (pred.peak_C - d.peak_C)[d.is_step == 0].abs().median() < 30
+
+
+def classical_pca(n, **kw):
+    from sklearn.decomposition import PCA
+    return PCA(min(n, 20), **kw)  # 40 plots cannot carry 200 components
