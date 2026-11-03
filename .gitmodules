@@ -1,0 +1,3 @@
+[submodule "dsc-read-bench"]
+	path = dsc-read-bench
+	url = https://github.com/ahbi8358/dsc-read-bench
