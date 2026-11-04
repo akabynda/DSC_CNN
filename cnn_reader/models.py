@@ -4,15 +4,17 @@ StructNet finds what is drawn: event positions and area as fractions of the axes
 first and last labeled ticks sit. What is written on the plot comes from the VLM's readings (common.ORACLE_COLUMNS),
 and common.values combines the two.
 DirectNet finds the same things on the whole picture, as fractions of the picture, without an axes box or a mask.
+SetNet does that for up to MAX_CURVES curves at once, in no set order, and says how many there are.
 E2ENet is the reference that reads everything itself: the whole picture straight into values.
 """
 import numpy as np
 import pandas as pd
 import torch
+from scipy.optimize import linear_sum_assignment
 from torch import nn
 from torch.nn import functional as F
 
-from common import values
+from common import MAX_CURVES, values
 
 T_CENTER, T_SCALE = 180.0, 120.0  # E2E temperatures: event temperatures span 60-300 °C
 LOG_DH_CENTER = 1.0               # E2E log10 ΔH, J/g
@@ -46,8 +48,8 @@ class Res1D(nn.Module):
         return F.relu(x + self.net(x))
 
 
-def stem(c):
-    return nn.Sequential(nn.Conv2d(1, c, 7, 2, 3, bias=False), nn.BatchNorm2d(c), nn.ReLU())
+def stem(c, cin=1):
+    return nn.Sequential(nn.Conv2d(cin, c, 7, 2, 3, bias=False), nn.BatchNorm2d(c), nn.ReLU())
 
 
 class E2ENet(nn.Module):
@@ -145,26 +147,27 @@ class DirectNet(nn.Module):
     The convolutions and the soft-argmax use the same weights at every position, so a layout shift is not new to them.
     """
 
-    def __init__(self):
+    def __init__(self, cin=1, heads=4, width=192):
         super().__init__()
-        self.e1 = nn.Sequential(stem(32), ResBlock(32, 48, 2), ResBlock(48, 48))        # 1/4
+        self.e1 = nn.Sequential(stem(32, cin), ResBlock(32, 48, 2), ResBlock(48, 48))   # 1/4
         self.e2 = nn.Sequential(ResBlock(48, 96, 2), ResBlock(96, 96))                  # 1/8
         self.e3 = nn.Sequential(ResBlock(96, 192, 2), ResBlock(192, 192))               # 1/16
         self.e4 = nn.Sequential(ResBlock(192, 256, 2), ResBlock(256, 256))              # 1/32
         self.d3 = ResBlock(256 + 192, 128)
         self.d2 = ResBlock(128 + 96, 96)
         self.d1 = nn.Sequential(ResBlock(96 + 48, 64), ResBlock(64, 64))
-        self.project_x = Project(64, 4, 192)  # one row per column
-        self.project_y = Project(64, 4, 192)  # one row per image row
-        self.res_x = nn.Sequential(*[Res1D(192, d) for d in (1, 2, 4, 8, 16)])
-        self.res_y = nn.Sequential(*[Res1D(192, d) for d in (1, 2, 4, 8)])
-        self.heat_x = nn.Conv1d(192, 5, 1)  # onset, peak, Tg, tick a, tick b
-        self.heat_y = nn.Conv1d(192, 2, 1)  # tick a, tick b
+        self.project_x = Project(64, heads, width)  # one row per column
+        self.project_y = Project(64, heads, width)  # one row per image row
+        self.res_x = nn.Sequential(*[Res1D(width, d) for d in (1, 2, 4, 8, 16)])
+        self.res_y = nn.Sequential(*[Res1D(width, d) for d in (1, 2, 4, 8)])
+        self.heat_x = nn.Conv1d(width, 5, 1)  # onset, peak, Tg, tick a, tick b
+        self.heat_y = nn.Conv1d(width, 2, 1)  # tick a, tick b
         self.pool_x, self.pool_y = nn.AdaptiveAvgPool1d(32), nn.AdaptiveAvgPool1d(16)
-        self.head = nn.Sequential(nn.Linear(192 * 48, 512), nn.ReLU(), nn.Linear(512, 3))
+        self.head = nn.Sequential(nn.Linear(width * 48, 512), nn.ReLU(), nn.Linear(512, 3))
 
-    def forward(self, batch):
-        e1 = self.e1(batch["image"])
+    def profiles(self, image):
+        """The picture as one feature row per column and one per image row, with each position's place in the picture."""
+        e1 = self.e1(image)
         e2 = self.e2(e1)
         e3 = self.e3(e2)
         up = lambda a, b: F.interpolate(a, size=b.shape[2:], mode="bilinear", align_corners=False)  # noqa: E731
@@ -176,11 +179,47 @@ class DirectNet(nn.Module):
         n_x, n_y = zx.shape[2], zy.shape[2]
         pos_x = (torch.arange(n_x, device=zx.device) + 0.5) / n_x
         pos_y = 1 - (torch.arange(n_y, device=zy.device) + 0.5) / n_y  # y counts from the bottom, rows from the top
+        return zx, zy, pos_x, pos_y
+
+    def forward(self, batch):
+        zx, zy, pos_x, pos_y = self.profiles(batch["image"])
         fx = (F.softmax(self.heat_x(zx), dim=2) * pos_x).sum(dim=2)
         fy = (F.softmax(self.heat_y(zy), dim=2) * pos_y).sum(dim=2)
         g = self.head(torch.cat([self.pool_x(zx).flatten(1), self.pool_y(zy).flatten(1)], dim=1))
         return {"onset_frac": fx[:, 0], "peak_frac": fx[:, 1], "tg_frac": fx[:, 2], "x_ticks": fx[:, 3:5], "y_ticks": fy,
                 "log_area": g[:, 0], "is_step": g[:, 1], "visual_up": g[:, 2]}
+
+
+class SetNet(DirectNet):
+    """Whole picture in color (3 x 384 x 640) -> up to k curves at once, in no set order, and the ticks they share.
+
+    Each slot gives one curve: where its event is along x (the peak top or Tg), its onset, area, shape and way up, and
+    whether the slot holds a curve at all, so the net counts the curves itself. A head shared by the slots reads the
+    features at the slot's own event and onset; the slot's id and all the event positions let it tell apart two slots
+    on one curve.
+    """
+
+    def __init__(self, k=MAX_CURVES, width=256):
+        super().__init__(cin=3, heads=8, width=width)
+        self.k = k
+        self.heat_x = nn.Conv1d(width, 2 * k + 2, 1)  # event of each slot, onset of each slot, tick a, tick b
+        self.summary = nn.Sequential(nn.Linear(width * 48, 512), nn.ReLU())
+        self.slot_id = nn.Parameter(torch.randn(k, 32))
+        self.head = nn.Sequential(nn.Linear(2 * width + 512 + 32 + k, 512), nn.ReLU(), nn.Linear(512, 4))
+
+    def forward(self, batch):
+        zx, zy, pos_x, pos_y = self.profiles(batch["image"])
+        k = self.k
+        heat = F.softmax(self.heat_x(zx), dim=2)
+        fx = (heat * pos_x).sum(dim=2)
+        fy = (F.softmax(self.heat_y(zy), dim=2) * pos_y).sum(dim=2)
+        at = torch.einsum("bsn,bcn->bsc", heat[:, :2 * k], zx)
+        b = zx.shape[0]
+        summary = self.summary(torch.cat([self.pool_x(zx).flatten(1), self.pool_y(zy).flatten(1)], dim=1))
+        g = self.head(torch.cat([at[:, :k], at[:, k:], summary[:, None].expand(-1, k, -1),
+                                 self.slot_id[None].expand(b, -1, -1), fx[:, None, :k].expand(-1, k, -1)], dim=2))
+        return {"event_frac": fx[:, :k], "onset_frac": fx[:, k:2 * k], "x_ticks": fx[:, 2 * k:], "y_ticks": fy,
+                "log_area": g[:, :, 0], "is_step": g[:, :, 1], "visual_up": g[:, :, 2], "exists": g[:, :, 3]}
 
 
 def struct_targets(r):
@@ -200,6 +239,28 @@ def e2e_targets(r):
             "peak": float(np.nan_to_num((r.peak_C - T_CENTER) / T_SCALE)),
             "tg": float(np.nan_to_num((r.tg_C - T_CENTER) / T_SCALE)),
             "log_dH": float(np.log10(r.dH)) - LOG_DH_CENTER if r.is_step == 0 else 0.0}
+
+
+def set_targets(d, k=MAX_CURVES):
+    """SetNet's targets from labels with one row per curve, the rows of a plot together. Arrays per plot: the curves'
+    values (plots, k), padded after the last curve, with `present` saying which are curves, and the ticks (plots, 2)."""
+    plot = d.seed.ne(d.seed.shift()).cumsum().to_numpy() - 1
+    curve = d.groupby("seed", sort=False).cumcount().to_numpy()
+    first = np.flatnonzero(curve == 0)
+
+    def per_curve(v):
+        a = np.zeros((len(first), k), dtype=np.float32)
+        a[plot, curve] = v
+        return a
+
+    peak = d.is_step.to_numpy() == 0
+    log_area = np.zeros(len(d))
+    log_area[peak] = np.log10(d.area_frac.to_numpy()[peak])
+    return {"present": per_curve(1.0), "event_frac": per_curve(d.peak_frac.fillna(d.tg_frac).to_numpy()),
+            "onset_frac": per_curve(d.onset_frac.fillna(0).to_numpy()), "log_area": per_curve(log_area),
+            "is_step": per_curve(d.is_step.to_numpy()), "visual_up": per_curve(d.visual_up.to_numpy()),
+            "x_ticks": d[["f_a", "f_b"]].to_numpy(dtype=np.float32)[first],
+            "y_ticks": d[["g_a", "g_b"]].to_numpy(dtype=np.float32)[first]}
 
 
 def huber(pred, target, scale, mask=None):
@@ -225,6 +286,95 @@ def struct_loss(o, t):
         "y_ticks": huber(o["y_ticks"], t["y_ticks"], 100),
     }
     return sum(terms.values()), terms
+
+
+def pair_terms(o, t):
+    """Each loss term of every slot against every true curve, (plots, slots, curves), in the scales of struct_loss."""
+    def h(q, scale, center=0.0):
+        e = (o[q][:, :, None] + center - t[q][:, None, :]).abs() * scale
+        return torch.where(e < 1, 0.5 * e * e, e - 0.5)
+
+    def bce(q):
+        logit, target = torch.broadcast_tensors(o[q][:, :, None], t[q][:, None, :])
+        return F.binary_cross_entropy_with_logits(logit, target, reduction="none")
+
+    peak = 1 - t["is_step"][:, None, :]
+    return {"event": h("event_frac", 110), "onset": h("onset_frac", 110) * peak,
+            "area": h("log_area", 25, LOG_AREA_CENTER) * peak, "shape": bce("is_step") + bce("visual_up") * peak}
+
+
+def assign_slots(cost, present):
+    """Which slot answers which true curve, at the least total cost of each plot. cost is (plots, slots, curves), present
+    is (plots, curves). Returns a boolean array of the shape of cost, with one True per true curve."""
+    chosen = np.zeros(cost.shape, dtype=bool)
+    for b, (c, p) in enumerate(zip(cost, present)):
+        slots, curves = linear_sum_assignment(c[:, p > 0])
+        chosen[b, slots, np.flatnonzero(p > 0)[curves]] = True
+    return chosen
+
+
+def set_loss(o, t):
+    """The loss of a set: slots are matched to true curves first, so no order of the curves is imposed on the net.
+    A slot left without a curve only learns to switch off."""
+    bce = F.binary_cross_entropy_with_logits
+    o = {q: v.float() for q, v in o.items()}
+    pairs = pair_terms(o, t)
+    switch = bce(o["exists"], torch.ones_like(o["exists"]), reduction="none") - bce(
+        o["exists"], torch.zeros_like(o["exists"]), reduction="none")
+    cost = sum(pairs.values()) + switch[:, :, None]
+    chosen = torch.as_tensor(assign_slots(cost.detach().cpu().numpy(), t["present"].cpu().numpy()), device=cost.device)
+    peak = (chosen * (1 - t["is_step"][:, None, :])).sum().clamp(min=1)
+    terms = {"event": (pairs["event"] * chosen).sum() / chosen.sum(), "onset": (pairs["onset"] * chosen).sum() / peak,
+             "area": (pairs["area"] * chosen).sum() / peak, "shape": (pairs["shape"] * chosen).sum() / chosen.sum(),
+             "exists": bce(o["exists"], chosen.any(dim=2).float()),
+             "x_ticks": huber(o["x_ticks"], t["x_ticks"], 110), "y_ticks": huber(o["y_ticks"], t["y_ticks"], 100)}
+    return sum(terms.values()), terms
+
+
+def decode_set(o, oracle):
+    """One row per slot, in plot order: benchmark values from SetNet's outputs and the VLM's readings of each plot (one
+    row per plot), and `plot_id`, `slot`, `exists`. The event is the peak top on a peak and Tg on a step."""
+    plots, k = o["exists"].shape
+    event = o["event_frac"].ravel()
+    geometry = pd.DataFrame({
+        "plot_id": np.repeat(np.arange(plots), k), "slot": np.tile(np.arange(k), plots), "exists": o["exists"].ravel() > 0,
+        "onset_frac": o["onset_frac"].ravel(), "peak_frac": event, "tg_frac": event,
+        "area_frac": 10.0 ** (o["log_area"].ravel().astype(np.float64) + LOG_AREA_CENTER),
+        "is_step": o["is_step"].ravel() > 0, "visual_up": o["visual_up"].ravel() > 0,
+        "f_a": np.repeat(o["x_ticks"][:, 0], k), "f_b": np.repeat(o["x_ticks"][:, 1], k),
+        "g_a": np.repeat(o["y_ticks"][:, 0], k), "g_b": np.repeat(o["y_ticks"][:, 1], k)})
+    each = oracle.iloc[geometry.plot_id].reset_index(drop=True)
+    return pd.concat([values(geometry, each), geometry], axis=1)
+
+
+def answer_costs(truth, pred):
+    """How far each answer is from each true curve of one plot, (curves, answers), in pass marks: 2 K and 10 %.
+    A step never answers for a peak or the other way around unless nothing else is left."""
+    peak_t = truth.is_step.to_numpy()[:, None] == 0
+    peak_p = ~pred.is_step.to_numpy()[None, :]
+    event_t = truth.peak_C.fillna(truth.tg_C).to_numpy()[:, None]
+    c = np.abs(pred.peak_C.to_numpy()[None, :] - event_t) / 2
+    onset = np.abs(pred.onset_C.to_numpy()[None, :] - truth.onset_C.to_numpy()[:, None]) / 2
+    dh = np.abs(pred.dH.to_numpy()[None, :] / truth.dH.to_numpy()[:, None] - 1) / 0.1
+    c = c + np.where(peak_t & peak_p, onset + dh, 0.0) + np.where(peak_t == peak_p, 0.0, 1e3)
+    return np.nan_to_num(c, nan=1e6, posinf=1e6)
+
+
+def align_answers(truth, pred):
+    """The answer the reader gave for each true curve, in the rows of truth, matched plot by plot at the least total
+    cost, since the reader's slots have no order. A curve with no answer has NaN values, which count as misses.
+    truth has one row per curve, the rows of a plot together, and `plot_id`; pred has decode_set's rows."""
+    kept = {b: g for b, g in pred[pred.exists].groupby("plot_id")}
+    rows = np.full(len(truth), -1)
+    position = 0
+    for b, t in truth.groupby("plot_id", sort=False):
+        if b in kept:
+            curves, answers = linear_sum_assignment(answer_costs(t, kept[b]))
+            rows[position + curves] = kept[b].index.to_numpy()[answers]
+        position += len(t)
+    out = pred.reindex(rows).reset_index(drop=True)
+    out.loc[rows < 0, "type_id"] = np.nan
+    return out
 
 
 def e2e_loss(o, t):

@@ -11,12 +11,19 @@ REPO = ROOT.parent / "dsc-read-bench"
 TYPES = ("melting", "crystallization", "glass_transition")
 RATE = 1 / 6  # K/s, 10 K/min: written in the title of every plot of this benchmark
 ORACLE_COLUMNS = ["x_a", "x_b", "y_a", "y_b", "M", "K0", "m", "rate", "exo_down"]  # what the VLM reads (add_oracle)
+MAX_CURVES = 3  # curves on one plot in the multi-curve data, and answers per plot of the reader that handles them
 
 
 def load_ink(path):
     """Image as 'ink' in 0..1: 1 - min(R, G, B). Black, red and blue curves all give high ink on white."""
     img = Image.open(path).convert("RGB")
     return 1 - np.asarray(img, dtype=np.float32).min(axis=2) / 255
+
+
+def load_rgb(path, h, w):
+    """Image resized to h x w, as ink per color channel in 0..1 (3 x h x w): white is 0, and a curve keeps its color."""
+    img = Image.open(path).convert("RGB").resize((w, h), Image.BILINEAR)
+    return 1 - np.asarray(img, dtype=np.float32).transpose(2, 0, 1) / 255
 
 
 def find_axes(ink):

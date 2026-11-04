@@ -16,6 +16,24 @@ Readers take a PNG of a DSC plot and return the values of [dsc-read-bench](https
 
 `cnn_reader/check_render.py` compares re-rendered dev curves with the benchmark's PNGs pixel by pixel.
 
+### Several curves on one plot
+
+`cnn_reader/gen_multi.py` draws 1 to 3 curves on one pair of axes, with the benchmark's `make_curve` and the look of `render.draw`. Each curve has one event. `labels.csv` has one row per curve.
+
+| Split | Seeds | Plots | Use |
+|---|---|---|---|
+| multi_train | 5,000,000 and up | 30,000 | fitting |
+| multi_val | 6,000,000 and up | 10,000 | the first 2,000 pick the epoch; the other 8,000 are the holdout |
+
+Knobs, drawn at random per plot:
+
+- number of curves: 1, 2 or 3;
+- layout: `overlaid` (curves stay around one level and can cross), `shifted` (steps of 0.4 of the widest curve's range, curves can still cross), `stacked` (steps of 1.05, curves do not touch);
+- colors: `distinct` (from a palette of 7), `close` (slight shifts in hue, saturation and value around one color), `same`;
+- legend: none, or in a corner, with names that say nothing about the curve.
+
+Noise, baseline and event are drawn per curve. All curves share a 100 K window, with events within 30 K of its middle. Mass, units and plot convention are shared. An event lower than 1/5 of the highest of its plot is scaled up to 1/5, together with its baseline and noise. The truth is built by the generator's own constructions on the scaled curve. The shifts are constants, so they do not change temperatures or areas.
+
 ## What is found and what is read
 
 The reader finds on the picture: `onset_x`, `peak_x`, `tg_x` (`*_frac` in the code) and `area` (`area_frac`) as fractions of the axes box, `shape` (`is_step`), `goes_up` (`visual_up`), and the positions of the first and last labeled ticks `f_a`, `f_b` on x and `g_a`, `g_b` on y, as fractions of the box, y counted from the bottom.
@@ -35,6 +53,7 @@ Formulas, in `common.values`:
 Input to all readers is ink = 1 - min(R, G, B). `common.find_axes` locates the axes box from the spine lines; a plot without top and right spines is unreadable for readers that use it.
 
 - `direct`: one CNN on the whole picture (384 x 640), no axes box and no mask. Encoder and decoder to 1/4 resolution, attention across rows and across columns, then soft-argmax along x (`onset_x`, `peak_x`, `tg_x`, `f_a`, `f_b`) and along y (`g_a`, `g_b`); `area`, `shape` and `goes_up` from the pooled profiles. All its fractions refer to the whole picture (`common.in_image`).
+- `SetNet` (`cnn_reader/train_multi.py`): `direct` for several curves. The input is RGB, as ink per channel. The net has 3 slots, and each gives one curve's event position (the peak top or Tg), onset, `area`, `shape`, `goes_up`, and a flag for whether the slot holds a curve, so the net counts the curves itself. The ticks are given once. Slots have no set order: in training each plot's slots are matched to its true curves at the least total loss (`scipy.optimize.linear_sum_assignment`), and slots left over only learn to switch their flag off. In scoring, a plot's answers are matched to its true curves at the least total error in pass marks; a curve with no answer is a miss. This scoring shows whether the set of values is right, and not which name a curve has.
 - `struct`: separate CNNs on the plot area (soft-argmax positions, as in Schmidt et al. 2019; area, shape, way up) and on the x and y strips (tick positions). The strips include the tick labels, which tell labeled ticks from minor ones.
 - `classical_trace`: gradient boosting on the curve digitized from the pixels, and on PCA components of the strips for the ticks.
 - `classical_whole`: gradient boosting on PCA components of the whole downscaled picture.
@@ -55,12 +74,16 @@ For the test set, `evaluate.test_oracle` redraws each plot from its seed to get 
 Clone with `git clone --recurse-submodules -c core.autocrlf=false <url>`: `score.py` checks the test set byte for byte. `pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130`. Python 3.14. Run from `cnn_reader/`:
 
 ```bash
-python -X utf8 -m pytest -q test_common.py test_models.py test_benchmark.py test_stress.py test_classical.py
+python -X utf8 -m pytest -q test_common.py test_models.py test_benchmark.py test_stress.py test_classical.py test_multi.py
 python -X utf8 check_render.py
 python -X utf8 gen_data.py val 10000
 python -X utf8 gen_data.py synth 10000
 python -X utf8 gen_data.py train 100000
 python -X utf8 train.py direct --n-train 30000 --epochs 10 --workers 10 --name direct_step1
+python -X utf8 gen_multi.py multi_val 10000
+python -X utf8 gen_multi.py multi_train 30000
+python -X utf8 train_multi.py train --n-train 30000 --epochs 15 --name set_k3
+python -X utf8 train_multi.py evaluate set_k3
 python -X utf8 train.py struct --epochs 6 --workers 6 --name struct
 python -X utf8 train.py e2e --epochs 8 --workers 6 --name e2e
 python -X utf8 classical.py whole
