@@ -89,6 +89,18 @@ def add_targets(d):
     return d
 
 
+def in_image(d):
+    """The same labels as fractions of the whole picture instead of the axes box, y still from the bottom.
+    common.values needs no change: the two ticks set the scale, whichever rectangle the fractions refer to."""
+    d = d.copy()
+    for q in ("onset_frac", "peak_frac", "tg_frac", "f_a", "f_b"):
+        d[q] = d.ax_left + d[q] * d.ax_w
+    for q in ("g_a", "g_b"):
+        d[q] = d.ax_bottom + d[q] * d.ax_h
+    d["area_frac"] = d.area_frac * d.ax_w * d.ax_h
+    return d
+
+
 def load_labels(split):
     return add_targets(add_oracle(pd.read_csv(DATA / split / "labels.csv")))
 

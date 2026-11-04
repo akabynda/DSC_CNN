@@ -103,3 +103,75 @@ def test_ticks_match_what_matplotlib_labels(tmp_path, monkeypatch, style):
             # What is written is what the VLM reads
             assert float(text_a.replace("\u2212", "-")) == pytest.approx(a)
             assert float(text_b.replace("\u2212", "-")) == pytest.approx(b)
+
+
+def test_image_fractions_still_give_the_right_answers(labels):
+    d = common.in_image(labels)
+    p = models.decode_struct(ideal_readings(d), d[common.ORACLE_COLUMNS])
+    peak = d.is_step == 0
+    assert np.allclose(p.peak_C[peak], d.peak_C[peak], atol=2e-3)
+    assert np.allclose(p.tg_C[~peak], d.tg_C[~peak], atol=2e-3)
+    assert np.allclose(p.dH[peak], d.dH[peak], rtol=1e-3)
+
+
+def test_image_fractions_land_on_the_pixels_of_the_plot(tmp_path, monkeypatch):
+    """Independent answer: the peak's lowest pixels and the tick marks, measured on the rendered picture."""
+    monkeypatch.setattr(gen_data, "ROOT", tmp_path)
+    monkeypatch.setattr(common, "DATA", tmp_path / "data")
+    monkeypatch.setattr(gen_data, "factors", lambda s: dict(
+        noise="low", baseline="flat", event="melting", convention="exo_up", units="K_Wg", style="plain"))
+    row = gen_data.make_one(("t", 321))
+    (tmp_path / "data/t").mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([row]).to_csv(tmp_path / "data/t/labels.csv", index=False)
+    d = common.in_image(common.load_labels("t")).iloc[0]
+
+    ink = common.load_ink(tmp_path / "data" / row["path"])
+    left, right, top, bottom = common.find_axes(ink)
+    inside = ink[top + 3:bottom - 2, left + 3:right - 2] > 0.5
+    lowest = np.flatnonzero(inside.any(axis=1))[-1]
+    peak_col = np.flatnonzero(inside[lowest]).mean() + left + 3 + 0.5
+    assert peak_col == pytest.approx(d.peak_frac * d.W, abs=4)  # 4 px is about 0.4 K on this plot
+
+    x_marks = np.flatnonzero(ink[bottom + 3] > 0.5)  # outward tick marks just below the bottom spine
+    assert x_marks[0] + 0.5 == pytest.approx(d.f_a * d.W, abs=2)
+    assert x_marks[-1] + 0.5 == pytest.approx(d.f_b * d.W, abs=2)
+    y_marks = np.flatnonzero(ink[:, left - 3] > 0.5)  # just left of the left spine
+    assert y_marks[-1] + 0.5 == pytest.approx((1 - d.g_a) * d.H, abs=2)
+    assert y_marks[0] + 0.5 == pytest.approx((1 - d.g_b) * d.H, abs=2)
+
+
+def test_direct_net_shapes_range_and_loss(labels):
+    net = models.DirectNet()
+    o = net({"image": torch.rand(2, 1, 384, 640)})
+    assert o["x_ticks"].shape == (2, 2) and o["y_ticks"].shape == (2, 2)
+    for k in ("onset_frac", "peak_frac", "tg_frac", "x_ticks", "y_ticks"):
+        assert ((o[k] >= 0) & (o[k] <= 1)).all()
+    d = common.in_image(labels)
+    t = torch.utils.data.default_collate([models.struct_targets(r) for r in d.iloc[:2].itertuples()])
+    t = {k: v.float() for k, v in t.items()}
+    loss, _ = models.struct_loss(o, t)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert net.project_x.score.weight.grad is not None
+
+
+def test_attend_on_one_row_reports_that_row():
+    w = torch.zeros(1, 1, 8, 5)
+    w[:, :, 3, :] = 1.0  # all attention on row 3 of 8
+    f = torch.arange(2 * 8 * 5, dtype=torch.float32).reshape(1, 2, 8, 5)
+    pooled, center, spread = models.attend(w, f)
+    assert np.allclose(center.numpy(), 3.5 / 8)
+    assert np.allclose(spread.numpy(), 1e-3)  # the floor that keeps the square root differentiable
+    assert np.allclose(pooled[0, 0].numpy(), f[0, :, 3, :].numpy())
+
+
+def test_attend_on_two_rows_reports_their_mean_and_spread():
+    w = torch.zeros(1, 1, 8, 1)
+    w[:, :, 1, :] = w[:, :, 5, :] = 0.5  # positions 1.5/8 and 5.5/8
+    _, center, spread = models.attend(w, torch.zeros(1, 1, 8, 1))
+    assert np.allclose(center.numpy(), 3.5 / 8)
+    assert np.allclose(spread.numpy(), 2 / 8)
+
+
+def test_project_output_shape():
+    assert models.Project(2, 3, 4)(torch.rand(2, 2, 8, 5)).shape == (2, 4, 5)

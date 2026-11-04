@@ -34,6 +34,7 @@ Formulas, in `common.values`:
 
 Input to all readers is ink = 1 - min(R, G, B). `common.find_axes` locates the axes box from the spine lines; a plot without top and right spines is unreadable for readers that use it.
 
+- `direct`: one CNN on the whole picture (384 x 640), no axes box and no mask. Encoder and decoder to 1/4 resolution, attention across rows and across columns, then soft-argmax along x (`onset_x`, `peak_x`, `tg_x`, `f_a`, `f_b`) and along y (`g_a`, `g_b`); `area`, `shape` and `goes_up` from the pooled profiles. All its fractions refer to the whole picture (`common.in_image`).
 - `struct`: separate CNNs on the plot area (soft-argmax positions, as in Schmidt et al. 2019; area, shape, way up) and on the x and y strips (tick positions). The strips include the tick labels, which tell labeled ticks from minor ones.
 - `classical_trace`: gradient boosting on the curve digitized from the pixels, and on PCA components of the strips for the ticks.
 - `classical_whole`: gradient boosting on PCA components of the whole downscaled picture.
@@ -59,6 +60,7 @@ python -X utf8 check_render.py
 python -X utf8 gen_data.py val 10000
 python -X utf8 gen_data.py synth 10000
 python -X utf8 gen_data.py train 100000
+python -X utf8 train.py direct --n-train 30000 --epochs 10 --workers 10 --name direct_step1
 python -X utf8 train.py struct --epochs 6 --workers 6 --name struct
 python -X utf8 train.py e2e --epochs 8 --workers 6 --name e2e
 python -X utf8 classical.py whole

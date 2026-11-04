@@ -3,6 +3,7 @@
 StructNet finds what is drawn: event positions and area as fractions of the axes box, shape and way up, and where the
 first and last labeled ticks sit. What is written on the plot comes from the VLM's readings (common.ORACLE_COLUMNS),
 and common.values combines the two.
+DirectNet finds the same things on the whole picture, as fractions of the picture, without an axes box or a mask.
 E2ENet is the reference that reads everything itself: the whole picture straight into values.
 """
 import numpy as np
@@ -112,6 +113,76 @@ class StructNet(nn.Module):
         return out
 
 
+def attend(w, f):
+    """Pool features f (b, c, a, l) with attention w (b, h, a, l) summing to 1 along a.
+    Returns the pooled features (b, h, c, l), and each head's mean position and spread along a, in 0..1 (b, h, l)."""
+    pos = ((torch.arange(f.shape[2], device=f.device) + 0.5) / f.shape[2]).view(1, 1, -1, 1)
+    center = (w * pos).sum(dim=2)
+    spread = ((w * pos**2).sum(dim=2) - center**2).clamp(min=1e-6).sqrt()
+    return torch.einsum("bhal,bcal->bhcl", w, f), center, spread
+
+
+class Project(nn.Module):
+    """Collapse a feature map to one row per position along the last axis, with learned attention across the other.
+
+    Attention stands in for a curve mask, and it is learned from the final targets alone. Its mean position and
+    spread across the collapsed axis go along, so the 1D layers can see how high the curve runs in each column.
+    """
+
+    def __init__(self, channels, heads, out):
+        super().__init__()
+        self.score = nn.Conv2d(channels, heads, 1)
+        self.to1d = nn.Sequential(nn.Conv1d(heads * (channels + 2), out, 1, bias=False), nn.BatchNorm1d(out), nn.ReLU())
+
+    def forward(self, f):
+        pooled, center, spread = attend(F.softmax(self.score(f), dim=2), f)
+        return self.to1d(torch.cat([pooled.flatten(1, 2), center, spread], dim=1))
+
+
+class DirectNet(nn.Module):
+    """Whole picture (1 x 384 x 640) -> fractions of the picture, shape and way up.
+
+    The convolutions and the soft-argmax use the same weights at every position, so a layout shift is not new to them.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.e1 = nn.Sequential(stem(32), ResBlock(32, 48, 2), ResBlock(48, 48))        # 1/4
+        self.e2 = nn.Sequential(ResBlock(48, 96, 2), ResBlock(96, 96))                  # 1/8
+        self.e3 = nn.Sequential(ResBlock(96, 192, 2), ResBlock(192, 192))               # 1/16
+        self.e4 = nn.Sequential(ResBlock(192, 256, 2), ResBlock(256, 256))              # 1/32
+        self.d3 = ResBlock(256 + 192, 128)
+        self.d2 = ResBlock(128 + 96, 96)
+        self.d1 = nn.Sequential(ResBlock(96 + 48, 64), ResBlock(64, 64))
+        self.project_x = Project(64, 4, 192)  # one row per column
+        self.project_y = Project(64, 4, 192)  # one row per image row
+        self.res_x = nn.Sequential(*[Res1D(192, d) for d in (1, 2, 4, 8, 16)])
+        self.res_y = nn.Sequential(*[Res1D(192, d) for d in (1, 2, 4, 8)])
+        self.heat_x = nn.Conv1d(192, 5, 1)  # onset, peak, Tg, tick a, tick b
+        self.heat_y = nn.Conv1d(192, 2, 1)  # tick a, tick b
+        self.pool_x, self.pool_y = nn.AdaptiveAvgPool1d(32), nn.AdaptiveAvgPool1d(16)
+        self.head = nn.Sequential(nn.Linear(192 * 48, 512), nn.ReLU(), nn.Linear(512, 3))
+
+    def forward(self, batch):
+        e1 = self.e1(batch["image"])
+        e2 = self.e2(e1)
+        e3 = self.e3(e2)
+        up = lambda a, b: F.interpolate(a, size=b.shape[2:], mode="bilinear", align_corners=False)  # noqa: E731
+        f = self.d3(torch.cat([up(self.e4(e3), e3), e3], dim=1))
+        f = self.d2(torch.cat([up(f, e2), e2], dim=1))
+        f = self.d1(torch.cat([up(f, e1), e1], dim=1))
+        zx = self.res_x(self.project_x(f))
+        zy = self.res_y(self.project_y(f.transpose(2, 3)))
+        n_x, n_y = zx.shape[2], zy.shape[2]
+        pos_x = (torch.arange(n_x, device=zx.device) + 0.5) / n_x
+        pos_y = 1 - (torch.arange(n_y, device=zy.device) + 0.5) / n_y  # y counts from the bottom, rows from the top
+        fx = (F.softmax(self.heat_x(zx), dim=2) * pos_x).sum(dim=2)
+        fy = (F.softmax(self.heat_y(zy), dim=2) * pos_y).sum(dim=2)
+        g = self.head(torch.cat([self.pool_x(zx).flatten(1), self.pool_y(zy).flatten(1)], dim=1))
+        return {"onset_frac": fx[:, 0], "peak_frac": fx[:, 1], "tg_frac": fx[:, 2], "x_ticks": fx[:, 3:5], "y_ticks": fy,
+                "log_area": g[:, 0], "is_step": g[:, 1], "visual_up": g[:, 2]}
+
+
 def struct_targets(r):
     """StructNet's targets from one row of labels."""
     return {
@@ -187,7 +258,8 @@ def decode_e2e(o, oracle=None):
 
 
 MODELS = {"e2e": (E2ENet, e2e_loss, decode_e2e, e2e_targets),
-          "struct": (StructNet, struct_loss, decode_struct, struct_targets)}
+          "struct": (StructNet, struct_loss, decode_struct, struct_targets),
+          "direct": (DirectNet, struct_loss, decode_struct, struct_targets)}
 
 
 def to_numpy_readings(o):

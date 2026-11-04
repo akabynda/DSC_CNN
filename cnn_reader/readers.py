@@ -10,7 +10,7 @@ from train import model_input
 
 def blank_input(kind):
     """An all-zero input, used for a plot whose axes box was not found; its row is marked unreadable afterwards."""
-    return model_input(kind, _blank_ink()) if kind == "e2e" else {
+    return model_input(kind, _blank_ink()) if kind != "struct" else {
         "curve": torch.zeros(1, 256, 1024), "xstrip": torch.zeros(1, 88, 1024), "ystrip": torch.zeros(1, 512, 160)}
 
 

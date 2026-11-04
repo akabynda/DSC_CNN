@@ -1,6 +1,6 @@
 """Train a CNN reader on generated plots. Tuning uses the val split only, never the benchmark's test set.
 
-Usage: python -X utf8 train.py e2e|struct --train-split train --n-train 100000 --epochs 15 --name NAME
+Usage: python -X utf8 train.py e2e|struct|direct --train-split train --n-train 100000 --epochs 15 --name NAME
 Writes runs/<name>/{config.json, log.csv, best.pt}.
 """
 import argparse
@@ -15,7 +15,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from common import DATA, ORACLE_COLUMNS, ROOT, crops, geometry_errors, load_ink, load_labels, metrics, resize
+from common import DATA, ORACLE_COLUMNS, ROOT, crops, geometry_errors, in_image, load_ink, load_labels, metrics, resize
 from models import MODELS, to_numpy_readings
 
 
@@ -23,6 +23,8 @@ def model_input(kind, ink):
     """Network input from a plot's ink array."""
     if kind == "e2e":
         return {"image": torch.from_numpy(resize(ink, 400, 640))[None]}
+    if kind == "direct":
+        return {"image": torch.from_numpy(resize(ink, 384, 640))[None]}
     curve, xstrip, ystrip = crops(ink)
     return {"curve": torch.from_numpy(curve)[None], "xstrip": torch.from_numpy(xstrip)[None],
             "ystrip": torch.from_numpy(ystrip)[None]}
@@ -107,6 +109,8 @@ def main():
     make_model, loss_fn, _, _ = MODELS[a.kind]
     train = load_labels(a.train_split).iloc[a.train_skip:a.train_skip + a.n_train]
     val = load_labels("val").iloc[:a.n_val]
+    if a.kind == "direct":
+        train, val = in_image(train), in_image(val)
     print(f"train {len(train)} val {len(val)}", flush=True)
     kw = dict(num_workers=a.workers, persistent_workers=True, pin_memory=True, prefetch_factor=4)
     train_loader = DataLoader(Plots(train, a.kind), a.batch, shuffle=True, drop_last=True,
@@ -143,7 +147,7 @@ def main():
         pred = predict(model, a.kind, val_loader, device, val)
         m = metrics(val, pred)
         s = score_of(m)
-        if a.kind == "struct":
+        if a.kind != "e2e":
             m |= geometry_errors(val, pred)
         row = {"epoch": epoch, "seconds": round(time.time() - t0), "loss": total / n, "val_score": s, **m,
                **{f"loss_{k}": v / n for k, v in terms_sum.items()}}
