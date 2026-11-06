@@ -34,6 +34,25 @@ Knobs, drawn at random per plot:
 
 Noise, baseline and event are drawn per curve. All curves share a 100 K window, with events within 30 K of its middle. Mass, units and plot convention are shared. An event lower than 1/5 of the highest of its plot is scaled up to 1/5, together with its baseline and noise. The truth is built by the generator's own constructions on the scaled curve. The shifts are constants, so they do not change temperatures or areas.
 
+### Several events on one curve
+
+`cnn_reader/gen_events.py` draws 1 to 3 curves on one pair of axes, with 1 to 3 events on each curve. `labels.csv` has one row per event, with `curve`, `event_number` (from left to right along the curve) and `n_events`. It reuses the knobs of the multi-curve plots: number of curves, layout, colors and legend.
+
+| Split | Seeds | Plots | Use |
+|---|---|---|---|
+| events_train | 7,000,000 and up | not generated yet | fitting |
+| events_val | 8,000,000 and up | not generated yet | choices and holdout |
+
+A curve is the sum of its events on one baseline, built with the functions of the benchmark's `generator.py`:
+
+- Event types are drawn independently, in any order along the curve. The settings of each event come from `draw_params`.
+- Events of one curve do not overlap. An event reaches as far as it differs by 2 % of its height from its level before or after. The events of a curve fit side by side in the 100 K window with a margin of 5 K at each edge. Their settings are drawn again if they do not fit, and the room left is split between the gaps at random. Events of different curves can overlap.
+- After a step the level of the curve stays shifted, and later events stand on the new level.
+- Baseline and noise are those of the curve's highest event, so a lower event of the curve has more noise relative to its height.
+- An event lower than 1/5 of the highest of its plot is scaled up to 1/5, with its own baseline and noise settings.
+- The truth of each event is built by the generator's constructions on that event alone.
+- `event_y` is the height on the plot, in the plot's units and sign, of the peak top or the Tg, on the curve without noise and after the vertical shift of its layout.
+
 ## What is found and what is read
 
 The reader finds on the picture: `onset_x`, `peak_x`, `tg_x` (`*_frac` in the code) and `area` (`area_frac`) as fractions of the axes box, `shape` (`is_step`), `goes_up` (`visual_up`), and the positions of the first and last labeled ticks `f_a`, `f_b` on x and `g_a`, `g_b` on y, as fractions of the box, y counted from the bottom.
@@ -74,7 +93,7 @@ For the test set, `evaluate.test_oracle` redraws each plot from its seed to get 
 Clone with `git clone --recurse-submodules -c core.autocrlf=false <url>`: `score.py` checks the test set byte for byte. `pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130`. Python 3.14. Run from `cnn_reader/`:
 
 ```bash
-python -X utf8 -m pytest -q test_common.py test_models.py test_benchmark.py test_stress.py test_classical.py test_multi.py
+python -X utf8 -m pytest -q test_common.py test_models.py test_benchmark.py test_stress.py test_classical.py test_multi.py test_events.py
 python -X utf8 check_render.py
 python -X utf8 gen_data.py val 10000
 python -X utf8 gen_data.py synth 10000
@@ -84,6 +103,8 @@ python -X utf8 gen_multi.py multi_val 10000
 python -X utf8 gen_multi.py multi_train 30000
 python -X utf8 train_multi.py train --n-train 30000 --epochs 15 --name set_k3
 python -X utf8 train_multi.py evaluate set_k3
+python -X utf8 gen_events.py events_val 10000
+python -X utf8 gen_events.py events_train 30000
 python -X utf8 train.py struct --epochs 6 --workers 6 --name struct
 python -X utf8 train.py e2e --epochs 8 --workers 6 --name e2e
 python -X utf8 classical.py whole
