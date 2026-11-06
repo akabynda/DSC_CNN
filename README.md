@@ -40,8 +40,8 @@ Noise, baseline and event are drawn per curve. All curves share a 100 K window, 
 
 | Split | Seeds | Plots | Use |
 |---|---|---|---|
-| events_train | 7,000,000 and up | not generated yet | fitting |
-| events_val | 8,000,000 and up | not generated yet | choices and holdout |
+| events_train | 7,000,000 and up | 30,000 | fitting |
+| events_val | 8,000,000 and up | 10,000 | the first 2,000 pick the epoch and compare the readers; the other 8,000 are the holdout |
 
 A curve is the sum of its events on one baseline, built with the functions of the benchmark's `generator.py`:
 
@@ -73,6 +73,11 @@ Input to all readers is ink = 1 - min(R, G, B). `common.find_axes` locates the a
 
 - `direct`: one CNN on the whole picture (384 x 640), no axes box and no mask. Encoder and decoder to 1/4 resolution, attention across rows and across columns, then soft-argmax along x (`onset_x`, `peak_x`, `tg_x`, `f_a`, `f_b`) and along y (`g_a`, `g_b`); `area`, `shape` and `goes_up` from the pooled profiles. All its fractions refer to the whole picture (`common.in_image`).
 - `SetNet` (`cnn_reader/train_multi.py`): `direct` for several curves. The input is RGB, as ink per channel. The net has 3 slots, and each gives one curve's event position (the peak top or Tg), onset, `area`, `shape`, `goes_up`, and a flag for whether the slot holds a curve, so the net counts the curves itself. The ticks are given once. Slots have no set order: in training each plot's slots are matched to its true curves at the least total loss (`scipy.optimize.linear_sum_assignment`), and slots left over only learn to switch their flag off. In scoring, a plot's answers are matched to its true curves at the least total error in pass marks; a curve with no answer is a miss. This scoring shows whether the set of values is right, and not which name a curve has.
+- Readers of plots with several events on each curve (`cnn_reader/train_events.py`), all with the input and encoder of `SetNet`, and the same ticks:
+  - `flat`: `SetNet` with 9 slots, one event each, in no set order. Each slot also gives a tag of 8 numbers.
+  - `nested`: the same net, with no tags. Slots come in 3 blocks of 3. In training, each block is matched to one true curve and its slots to that curve's events, at the least total loss of the plot. The block an answer comes from is its curve.
+  - `map`: a map at 1/4 of the picture's size (96 x 160 cells), objects as points as in Zhou et al. 2019. Each cell gives a score for holding an event's point (the peak top or the middle of the step), the exact point, onset, `area`, `shape`, `goes_up`, and a tag. It sees its own features, its place, and the profiles of its column and row. The number of events is not fixed. Answers are the local peaks of the score above a threshold, chosen on the 2,000 plots that pick the epoch.
+  - Tags say which curve an event is on, as in Newell et al. 2017: in training, the squared distance of two tags gives the chance that their events are on one curve. In reading, answers join while the average squared distance of their tags is below 1.
 - `struct`: separate CNNs on the plot area (soft-argmax positions, as in Schmidt et al. 2019; area, shape, way up) and on the x and y strips (tick positions). The strips include the tick labels, which tell labeled ticks from minor ones.
 - `classical_trace`: gradient boosting on the curve digitized from the pixels, and on PCA components of the strips for the ticks.
 - `classical_whole`: gradient boosting on PCA components of the whole downscaled picture.
@@ -81,6 +86,8 @@ Input to all readers is ink = 1 - min(R, G, B). `common.find_axes` locates the a
 ## Scoring
 
 `cnn_reader/benchmark.py` builds each reply in the benchmark's answer format and scores it with its `score.score_reply`, after `score.load_curves` checks `SHA256SUMS`. Pass marks: 2 K for temperatures, 10 % for ΔH. A value not read counts as a fail. The unit of analysis is one curve. Intervals are Wilson 95 %. Comparisons with the benchmark's vision readers use the exact McNemar test on the same curves, Holm-corrected over all comparisons of one evaluation. Those readers read the axes themselves, unlike `struct` and `classical_*`.
+
+`train_events.py` scores all its readers alike. Values: a plot's answers are matched to its true events at the least total error in pass marks, whatever curves the reader puts them on, with the marks above. Grouping, per plot: is the number of events right, is the number of curves right, and is every pair of events put on one curve or on two as drawn. `grouped` means that the number of events is right, each event has an answer, and all pairs are right. `all right` means that the plot is also right in every value of every event. This shows that events are on the right curves, and not which name a curve has.
 
 For the test set, `evaluate.test_oracle` redraws each plot from its seed to get its axes and compares it with the committed PNG. `geometry_errors` reports the reader's own outputs separately from the values.
 
@@ -93,7 +100,7 @@ For the test set, `evaluate.test_oracle` redraws each plot from its seed to get 
 Clone with `git clone --recurse-submodules -c core.autocrlf=false <url>`: `score.py` checks the test set byte for byte. `pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130`. Python 3.14. Run from `cnn_reader/`:
 
 ```bash
-python -X utf8 -m pytest -q test_common.py test_models.py test_benchmark.py test_stress.py test_classical.py test_multi.py test_events.py
+python -X utf8 -m pytest -q test_common.py test_models.py test_benchmark.py test_stress.py test_classical.py test_multi.py test_events.py test_event_nets.py
 python -X utf8 check_render.py
 python -X utf8 gen_data.py val 10000
 python -X utf8 gen_data.py synth 10000
@@ -105,6 +112,15 @@ python -X utf8 train_multi.py train --n-train 30000 --epochs 15 --name set_k3
 python -X utf8 train_multi.py evaluate set_k3
 python -X utf8 gen_events.py events_val 10000
 python -X utf8 gen_events.py events_train 30000
+python -X utf8 train_events.py train flat --n-train 30000 --epochs 15 --name events_flat
+python -X utf8 train_events.py train nested --n-train 30000 --epochs 15 --name events_nested
+python -X utf8 train_events.py train map --n-train 30000 --epochs 15 --name events_map
+python -X utf8 train_events.py evaluate events_flat --on selection
+python -X utf8 train_events.py evaluate events_nested --on selection
+python -X utf8 train_events.py evaluate events_map --on selection
+python -X utf8 train_events.py evaluate events_flat
+python -X utf8 train_events.py evaluate events_nested
+python -X utf8 train_events.py evaluate events_map
 python -X utf8 train.py struct --epochs 6 --workers 6 --name struct
 python -X utf8 train.py e2e --epochs 8 --workers 6 --name e2e
 python -X utf8 classical.py whole

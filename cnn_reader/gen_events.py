@@ -11,11 +11,11 @@ from pathlib import Path
 import numpy as np
 
 import gen_multi
+from common import MAX_EVENTS
 from gen_multi import gen_data, generator, render
 
 ROOT = Path(__file__).resolve().parent
 FIRST_SEED = {"events_train": 7_000_000, "events_val": 8_000_000}
-MAX_EVENTS = 3   # events on one curve
 MARGIN_K = 5     # no event reaches closer than this to the edge of the window
 REACH = 0.02     # an event ends where it is within this fraction of its height of its level before or after
 COLUMNS = ["seed", "path", "curve", "n_curves", "event_number", "n_events", "layout", "colors", "legend", "color", "label",

@@ -12,6 +12,7 @@ TYPES = ("melting", "crystallization", "glass_transition")
 RATE = 1 / 6  # K/s, 10 K/min: written in the title of every plot of this benchmark
 ORACLE_COLUMNS = ["x_a", "x_b", "y_a", "y_b", "M", "K0", "m", "rate", "exo_down"]  # what the VLM reads (add_oracle)
 MAX_CURVES = 3  # curves on one plot in the multi-curve data, and answers per plot of the reader that handles them
+MAX_EVENTS = 3  # events on one curve in the multi-event data
 
 
 def load_ink(path):
