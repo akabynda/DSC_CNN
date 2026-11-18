@@ -10,3 +10,6 @@ cnn_reader/data/
 cnn_reader/runs/
 cnn_reader/*.log
 cnn_reader/crops_preview.png
+
+# Personal explainer pages (visual-explainer skill), never committed
+visual_docs/
