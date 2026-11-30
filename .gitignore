@@ -13,3 +13,8 @@ cnn_reader/crops_preview.png
 
 # Personal explainer pages (visual-explainer skill), never committed
 visual_docs/
+
+# Agent instructions, kept out of Git
+AGENTS.md
+CLAUDE.md
+agent-guidelines/
