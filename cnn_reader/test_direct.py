@@ -72,6 +72,22 @@ def test_missing_and_duplicate_detections_are_penalized():
     assert score["matched"] == score["pair_pass"] == 0 and score["center_mae"] is None
 
 
+def test_unmatched_and_step_heat_answers_count_even_if_all_real_peaks_abstain():
+    events, scale, _, m = ideal()
+    events[0][0, d.HEAT] = np.nan
+    m[0, 10, 1, 1] = -1
+    predictions = d.predict(m, scale)
+    predictions[0][1, [d.KIND, d.HEAT]] = [0, 8]  # a step classified as a peak
+    extra = predictions[0][1].copy()
+    extra[d.X] = 0.9
+    low = extra.copy()
+    low[d.SCORE] = 0.2
+    predictions[1] = np.stack((extra, low))  # no real events here
+    report = d.metrics(events, predictions, .5)
+    assert report["hidden_answered"] == 0 and report["hidden_refusal"] == 1
+    assert report["dH_reported"] == report["plots_with_dH"] == report["dH_outside_matched_peaks"] == 2
+
+
 def test_cell_matching_does_not_consult_physical_values_and_limits_are_inclusive():
     truth, scale, _, m = ideal()
     predictions = d.predict(m, scale)
