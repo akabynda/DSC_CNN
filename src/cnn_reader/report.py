@@ -8,10 +8,11 @@ from contextlib import closing
 from pathlib import Path
 
 import numpy as np
+import torch
 
-from .common import DATA, ROOT
+from .common import DATA, ROOT, boundary_error
 from .corpus import GeometrySet
-from .geometry_metrics import evaluate
+from .geometry_metrics import CELL_LIMIT, evaluate
 from .geometry_reader import calibrate
 from .geometry_train import atomic, write_json
 from .models import TAG_SIZE
@@ -81,14 +82,49 @@ def overlay(plot, pred):
     t = plot.targets
     anchors = np.flatnonzero(t["present"])
     ground = {i: points(t, i, t["boundary_valid"][i]) for i in anchors}
-    matched, extra = [], []
+    matched, extra, details = [], [], []
+    totals = [int(((t["is_step"][anchors] == step) & (t["boundary_valid"][anchors] > 0)).sum())
+              for step in (0, 1)]
     for j, reading in enumerate(calibrate([plot], pred)):
         detection = points(pred, j)
         if reading is None:
             extra.append(detection)
         else:
-            matched.append([ground.pop(reading["event_row"]), detection])
-    return dict(matched=matched, missed=list(ground.values()), extra=extra)
+            i = reading["event_row"]
+            matched.append([ground.pop(i), detection])
+            # Use unrounded coordinates. View coordinates are for display only.
+            error = (float(boundary_error(t["boundaries"][i], pred["boundaries"][j]))
+                     if t["boundary_valid"][i] else None)
+            details.append([int(t["is_step"][i]), error])
+    return dict(matched=matched, missed=list(ground.values()), extra=extra, details=details, pair_totals=totals)
+
+
+def pair_diagnostics(views, scores):
+    """Partition evaluable pairs by reference type and the first unsuccessful step."""
+    groups = {}
+    for step, name in enumerate(("peak", "tg")):
+        total = sum(v["pair_totals"][step] for v in views)
+        errors = [e for v in views for kind, e in v["details"] if kind == step and e is not None]
+        correct = sum(int(e <= CELL_LIMIT) for e in errors)
+        groups[name] = dict(total=total, missed=total - len(errors), outside=len(errors) - correct, correct=correct)
+    if (sum(v["total"] for v in groups.values()) != scores["boundaries"]
+            or sum(v["correct"] for v in groups.values()) != scores["boundary_correct"]
+            or sum(v["correct"] + v["outside"] for v in groups.values()) != scores["boundary_measured"]):
+        raise ValueError("Inconsistent boundary diagnostics")
+    return groups
+
+
+def update_count(run, config):
+    """The mixed-precision scaler can skip a gradient update. Report actual optimizer steps."""
+    if not (run / "last.pt").is_file():
+        return None
+    state = torch.load(run / "last.pt", map_location="cpu", weights_only=True, mmap=True)
+    steps = state["scheduler"]["last_epoch"]
+    actual = {int(v["step"]) for v in state["optimizer"]["state"].values()}
+    if (state["config"] != config or state["epoch"] != config["epochs"] or actual != {steps}
+            or not 0 <= steps <= config["steps"]):
+        raise ValueError("Inconsistent training checkpoint")
+    return steps
 
 
 def strata(keys, events, panels, warned):
@@ -132,7 +168,8 @@ def analyze_test(test, run, out, config, result):
     for key, value in measured.items():
         if value != result["geometry"][key]:
             raise ValueError(f"Metric differs after reading saved predictions: {key}")
-    return dict(groups={k: pooled(v) for k, v in groups.items()}, intervals=intervals(rows)), views
+    return dict(groups={k: pooled(v) for k, v in groups.items()}, intervals=intervals(rows),
+                boundary_groups=pair_diagnostics(views, measured), cell_limit=float(CELL_LIMIT)), views
 
 
 def build(run, out):
@@ -148,7 +185,8 @@ def build(run, out):
             raise ValueError(f"Wrong audit for {name}")
     with closing(GeometrySet(DATA / config["data"] / "test")) as test:
         analysis, views = analyze_test(test, run, out, config, result)
-    summary = dict(config=config, audit=audit["splits"], log=log, result=result, **analysis)
+    summary = dict(config=config, audit=audit["splits"], log=log, result=result,
+                   updates=update_count(run, config), **analysis)
     write_json(out / "report.json", summary)
     template = (Path(__file__).parent / "templates/geometry_report.html").read_text(encoding="utf-8")
     body = json.dumps(dict(**summary, views=views), ensure_ascii=False, allow_nan=False, separators=(",", ":"))

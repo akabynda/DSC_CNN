@@ -64,6 +64,10 @@
     <label><input id="pair" type="checkbox"> Пары границ</label>
     <label><input id="onlyErrors" type="checkbox"> Только пропуски и лишние центры</label>
   </div>
+  <div class="tools">
+    <select id="focusPair" aria-label="Рассмотреть одно совпадение"></select>
+    <small id="pairDetail" aria-live="polite"></small>
+  </div>
   <p id="example" aria-live="polite"></p><small id="keys"></small>
 </section>
 <section>
@@ -71,6 +75,9 @@
   <div id="test"></div>
   <p>Пропущенные события снижают долю попаданий. Средняя ошибка температуры рассчитана по совпавшим центрам. Для ΔH берётся медиана абсолютных относительных ошибок на пиках с численным ответом.</p>
   <p id="errors"></p>
+  <h3 style="margin-top:22px">Где теряются пары границ</h3>
+  <div id="pairTable"></div>
+  <small>Группы заданы по эталону. Для последнего столбца учитываются только события с найденным центром. Для Tg пара ограничивает ступень стеклования.</small>
 </section>
 <section>
   <h2>Как меняется качество с усложнением графиков</h2>
@@ -82,6 +89,7 @@
   <div class="legend"><span style="color:var(--blue)">● Обучение</span><span class="pred">◆ Валидация</span></div>
   <svg class="chart" id="losses" role="img" aria-label="Общая ошибка обучения и валидации по эпохам"></svg>
   <p id="selected"></p>
+  <p id="updates"></p>
   <details><summary>Числа по эпохам</summary><div id="history"></div></details>
 </section>
 <section>
@@ -140,6 +148,13 @@ table('test',['Показатель','Попадания','Доля','Базов
   ['Все центры и группы кривых',ratio(s.grouped_right,s.plots),pct(s.grouped),'—']
 ]);
 text('errors','Средняя ошибка температуры '+number(s.center_mae,2)+' °C. Медианная ошибка ΔH '+number(s.dH_medape,1)+'% на '+number(s.dH_measured)+' пиках, для медианы обучающей выборки '+number(s.dH_baseline_medape,1)+'%.');
+const pairRow=(label,r)=>[label,number(r.total),number(r.missed),number(r.outside),number(r.correct),
+  pct(r.total?r.correct/r.total:null),pct(r.total>r.missed?r.correct/(r.total-r.missed):null)];
+table('pairTable',['Событие','Всего пар','Центр пропущен','Граница вне допуска','Обе верны','Из всех','Из найденных'],[
+  pairRow('Пик',run.boundary_groups.peak),pairRow('Стеклование (Tg)',run.boundary_groups.tg),
+  pairRow('Все события',{total:s.boundaries,missed:s.boundaries-s.boundary_measured,
+    outside:s.boundary_measured-s.boundary_correct,correct:s.boundary_correct})
+]);
 const cuts=[];
 for(const [title,names] of [
   ['Дополнительные мутации',['0–7','8–15','16–24']],
@@ -152,6 +167,7 @@ for(const [title,names] of [
 }
 table('breakdown',['Группа','Кадры','Центры','F1','Обе границы','T в ±2 K','ΔH в ±10%'],cuts);
 text('selected','Минимальная ошибка на валидации получена на эпохе '+result.epoch+'. Порог детекции '+number(result.threshold,2)+' выбран по максимальному F1 на валидации.');
+if(run.updates!=null)text('updates','Оптимизатор выполнил '+ratio(run.updates,config.steps)+' обновлений весов. Пропущено при масштабировании градиентов '+number(config.steps-run.updates)+'.');
 table('history',['Эпоха','Секунды','Обучение','Валидация','F1','Обе границы','ΔH в ±10%'],log.map(r=>[r.epoch,number(r.seconds),number(r.loss,3),number(r.val_loss,3),pct(r.f1),pct(r.boundary_pass),pct(r.dH_pass)]));
 const parts=[audit.train,audit.val,audit.test], names=['Обучение','Валидация','Тест'];
 const sum=key=>parts.reduce((a,b)=>a+(b[key]||0),0);
@@ -213,6 +229,11 @@ function renderMarks(){
       }
     }
   }
+  const index=el('focusPair').selectedIndex-1;
+  if(index>=0){
+    const [a,b]=item.matched[index];
+    draw(a,true);draw(b,false);return
+  }
   if(!el('onlyErrors').checked)for(const [a,b] of item.matched){draw(a,true);draw(b,false)}
   item.missed.forEach(a=>draw(a,true));item.extra.forEach(b=>draw(b,false))
 }
@@ -223,6 +244,11 @@ function show(i){
   el('prev').disabled=current===0;el('next').disabled=current>=subset.length-1;
   text('position',item?(current+1)+' / '+subset.length:'Нет примеров');
   el('source').hidden=el('raster').hidden=!item;
+  text('pairDetail','');
+  el('focusPair').replaceChildren(new Option('Все события графика',''),
+    ...(item?.details||[]).map(([step,e],j)=>new Option((j+1)+'. '+(step?'Tg':'Пик')+' · '+
+      (e==null?'нет пары в кадре':e<=run.cell_limit?'в допуске':'вне допуска'),j)));
+  el('focusPair').disabled=!item?.details.length;
   if(!item){text('example','');text('keys','');renderMarks();return}
   el('raster').src=item.path;el('source').href=item.path;
   text('example','Совпадений '+item.matched.length+' · Пропущено '+item.missed.length+' · Лишних '+item.extra.length+' · Панелей '+item.panels+' · Дополнительных мутаций '+item.n);
@@ -235,7 +261,17 @@ function filter(){
 }
 el('seed').onchange=()=>show(el('seed').selectedIndex);el('filter').onchange=filter;
 el('prev').onclick=()=>show(current-1);el('next').onclick=()=>show(current+1);
-for(const id of ['truth','prediction','pair','onlyErrors'])el(id).onchange=renderMarks;
+for(const id of ['truth','prediction','pair'])el(id).onchange=renderMarks;
+el('focusPair').onchange=()=>{
+  const index=el('focusPair').selectedIndex-1;
+  if(index>=0){
+    el('onlyErrors').checked=false;el('pair').checked=true;
+    const e=subset[current].details[index][1];
+    text('pairDetail',e==null?'Эталонная пара неполная.':'Максимальная ошибка по одной оси — '+number(e,Math.abs(e-1)<.0005?6:3)+' яч. карты при лучшей перестановке.')
+  }else text('pairDetail','');
+  renderMarks()
+};
+el('onlyErrors').onchange=()=>{el('focusPair').selectedIndex=0;text('pairDetail','');renderMarks()};
 el('raster').onload=renderMarks;el('raster').onerror=()=>text('example','Проверьте путь к исходному изображению в data.');
 new ResizeObserver(renderMarks).observe(el('raster'));new ResizeObserver(chart).observe(el('losses'));
 filter();chart();
