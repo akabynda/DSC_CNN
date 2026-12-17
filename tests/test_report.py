@@ -4,6 +4,7 @@ from contextlib import closing
 
 import numpy as np
 import pytest
+import torch
 
 from cnn_reader import report
 from cnn_reader.corpus import GeometrySet
@@ -42,6 +43,38 @@ def test_overlay_uses_top_origin_and_same_assignment_for_both_marks():
     truth, prediction = v["matched"][0]
     assert truth[1:] == [[.15, .4], [.25, .6]] == prediction[1:][::-1]
     assert v["matched"][1][0] == [[.4, .5]]
+
+
+def test_boundary_diagnostics_split_missed_centers_and_pair_errors_by_reference_type():
+    a = chart(.1, .2, .4, .6, .9)
+    a.targets["is_step"][2:4] = 1
+    a.targets["boundary_valid"][4] = 0
+    p = detections(a)
+    p["event_frac"][0] += .035
+    p["boundaries"][1, 0, 0] += 1 / 160
+    p["boundaries"][2, 1, 1] += 1.01 / 96
+    p["is_step"][:] = -1
+    view = report.overlay(a, p)
+    scores = dict(boundaries=4, boundary_correct=2, boundary_measured=3)
+    assert report.pair_diagnostics([view], scores) == {
+        "peak": dict(total=2, missed=1, outside=0, correct=1),
+        "tg": dict(total=2, missed=0, outside=1, correct=1)}
+    assert view["details"][-1] == [0, None]
+    with pytest.raises(ValueError, match="boundary diagnostics"):
+        report.pair_diagnostics([view], dict(scores, boundary_correct=1))
+
+
+def test_update_count_uses_successful_steps_and_checks_optimizer(tmp_path):
+    config = dict(epochs=1, steps=4)
+    assert report.update_count(tmp_path, config) is None
+    state = dict(config=config, epoch=1, scheduler={"last_epoch": 3},
+                 optimizer={"state": {0: {"step": torch.tensor(3.)}}})
+    torch.save(state, tmp_path / "last.pt")
+    assert report.update_count(tmp_path, config) == 3
+    state["scheduler"]["last_epoch"] = 4
+    torch.save(state, tmp_path / "last.pt")
+    with pytest.raises(ValueError, match="training checkpoint"):
+        report.update_count(tmp_path, config)
 
 
 def test_report_rechecks_saved_per_plot_predictions_and_links(corpus, monkeypatch, tmp_path):
