@@ -1,5 +1,6 @@
 """Stream final-image geometry, keeping per-line calibration and physical truth out of PointNet."""
 import csv
+import hashlib
 import json
 import math
 from dataclasses import dataclass
@@ -241,7 +242,15 @@ def make_plot(record, rows, *, allow_missing_area=False):
                 record["image"].get("sha256"))
 
 
-def iter_plots(folder, *, allow_missing_area=False):
+def check_original(folder, record):
+    """Verify an archived full-size image against dscgen's original bytes."""
+    path = Path(folder) / record["path"]
+    with path.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != record["image"]["sha256"]:
+            raise ValueError(f"Wrong image digest for {path}")
+
+
+def iter_plots(folder, *, allow_missing_area=False, verify_originals=False):
     """Join by increasing seed in bounded memory, including empty records and gaps from failed seeds.
 
     Set allow_missing_area only to inspect a pre-area dataset. Its area targets are masked.
@@ -257,6 +266,8 @@ def iter_plots(folder, *, allow_missing_area=False):
         row_seed, rows = next(grouped, (None, ()))
         previous = -1
         for record in map(json.loads, plots):
+            if verify_originals:
+                check_original(folder, record)
             seed = record["seed"]
             if seed <= previous or (row_seed is not None and row_seed < seed):
                 raise ValueError(f"{folder}: inconsistent seed order at {seed}")

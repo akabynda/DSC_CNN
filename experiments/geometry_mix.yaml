@@ -1,0 +1,10 @@
+# Independently sampled seeds. Count successful images, retaining every failure reason.
+sampler_seed: 20261217
+extra_mutators: [0, 24]
+curves: [1, 15]
+events: [0, 8]
+shard_size: 100
+splits:
+  train: {first_seed: 100000000, count: 10000}
+  val:   {first_seed: 110000000, count: 1000}
+  test:  {first_seed: 120000000, count: 1000}
