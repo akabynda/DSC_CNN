@@ -5,6 +5,8 @@ differential scanning calorimetry plots. It predicts the center of each event, t
 interchangeable boundary points, peak area and curve membership. The
 [geometry experiment](docs/geometry.md) converts these predictions to physical
 units using the generator's calibration for each matched line.
+The geometry reader retains hidden points in the labels and masks them in training
+and evaluation. An incomplete pair leaves a visible center available for learning.
 
 | Path | Contents |
 | --- | --- |
@@ -64,6 +66,28 @@ Use a fresh name for a separate experiment. Put its audit in `reports/<name>/dat
 Open `reports/geometry_mix/index.html` locally. Keep `data/geometry_mix/test`
 in place for the interactive overlay. The report command checks the saved
 predictions against `runs/geometry_mix/test.json` without executing the network again.
+
+## Comparing maps on an existing dataset
+
+Fresh generation includes point visibility. To compare against a saved run whose
+labels predate visibility, keep the original dataset, predictions and configuration.
+Replay the same seeds into a **new** directory with the pinned generator. The
+following commands assume an existing unmasked `geometry_mix` run and its data.
+Use the original Python and rendering environment. Set `OPENBLAS_NUM_THREADS` and
+`OMP_NUM_THREADS` to 1 in the shell.
+
+```sh
+python -B -X utf8 -m cnn_reader.relabel data/geometry_mix data/geometry_visible --workers 12 --splits train val test
+python -B -X utf8 -m cnn_reader.dataset_audit data/geometry_visible --output reports/visible_maps/dataset.json
+python -B -X utf8 -m cnn_reader.geometry_train --data geometry_visible --name visible_160 --epochs 8 --batch 12 --lr 0.001 --seed 0 --map-scale 1
+python -B -X utf8 -m cnn_reader.geometry_train --data geometry_visible --name visible_320 --epochs 8 --batch 12 --lr 0.001 --seed 0 --map-scale 2
+python -B -X utf8 -m cnn_reader.compare_maps --data geometry_visible --baseline geometry_mix --standard visible_160 --dense visible_320 --output reports/visible_maps
+```
+
+Repeat the replay command to resume verified shards. Keep `data/geometry_visible/test`
+beside the report tree. Open `reports/visible_maps/index.html` to switch models on
+the same plot and inspect hidden coordinates and excluded predictions. Aggregated
+metrics, paired differences and intervals are in `reports/visible_maps/report.json`.
 
 ## Other protocols
 

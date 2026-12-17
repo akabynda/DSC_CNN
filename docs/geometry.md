@@ -26,16 +26,17 @@ values = calibrate(plots, predictions)
 ```
 
 * `inputs` holds only the 384 × 640 RGB ink tensor. Coordinates in `targets` are
-  `x / img_W` and `1 − y / img_H`. The peak and Tg anchors in the image contribute
-  to the map. A pair contributes only when both points are known and in the image.
-  Covered points retain their flags and are included. Empty slots are masked.
+  `x / img_W` and `1 − y / img_H`. Visible peak and Tg anchors contribute to the map.
+  A pair contributes only for a visible center and two visible endpoints.
+  Empty slots are masked.
   Branches of a curve share its group within a panel. A batch needs no shared ticks.
 * `area_frac` is the generator's integral for the entire isolated peak, transformed
   to final pixels squared and divided by image width times height. The generator also
   exports `area_px2` and `area_axes_frac`. Cropping can make a fraction exceed 1.
-  Positive fractions train the log₁₀ area. Zero, missing and Tg areas have no log target.
+  A positive fraction with a complete visible peak triplet trains the log₁₀ area.
+  Zero, missing and Tg areas have no log target.
 * `plots` holds both physical answers and separate ideal calibration per line.
-  `calibrate` matches detections one-to-one within one map cell on both axes,
+  `calibrate` matches detections one-to-one within the evaluation tolerance on both axes,
   using only anchor positions. Each matched detection gets its line's calibration.
   Unmatched detections return `None`. This evaluates geometric predictions under
   ideal axis reading and line association, including on plots with hidden numbers.
@@ -48,6 +49,24 @@ normalized edge vectors. Multiply by the absolute product of the axis spans, the
 divide by the vertical conversion factor, the scan rate in K/s and, for mW, the
 sample mass in mg. The result is J/g. The audit checks temperatures to 10⁻⁷ K
 and enthalpies to 10⁻⁸ times the larger of 1 J/g and the reference magnitude.
+
+## Visibility
+
+Each event retains its coordinates and physical truth. For the anchor (peak or Tg),
+start and end, `known`, `inside_image`, `covered`, `occluded` and `hidden` have
+three columns in that order. The [generator](../dsc-read-bench/dscgen/README.md#point-visibility)
+uses bounding boxes for `covered` and later opaque paint at the point for
+`occluded`. Translucent backgrounds pass this test. Opaque text on top can
+still hide the point. The broader `hidden` mask also covers breaks, points outside
+the recording, axes or frame, unavailable paint measurements and uniform images.
+Visibility at a coordinate cannot guarantee enough contrast after resizing or
+compression, or visibility of the surrounding profile or tangent.
+
+An in-frame hidden center has `ignored=1` and `present=0`. It contributes to
+no event loss. If only a boundary is hidden, the center stays active and both
+`boundary_valid` and `area_valid` are zero. The audit counts these exclusions
+separately. For legacy data without visibility fields, `visibility_known` is false
+and the original in-frame rules apply. The loader rejects partial visibility labels.
 
 ## Sampling and storage
 
@@ -75,13 +94,25 @@ original and resized image hashes across splits, test pixels and physical conver
 Keep the actual shards and manifests for resuming a fit. The SHA-256 checks
 cover archive bytes, including ZIP metadata.
 
+The [replay command](../src/cnn_reader/relabel.py) takes the original successful
+seeds in order, copies failed attempts and checks the selected mutators, original
+image digest, exact network RGB bytes and existing CSV values before publishing
+each shard. Source split hashes, versions and the replay code digest are kept in
+`dataset.json`. The output keeps its own copies of the input archives and test images.
+
 ## Training
 
-The input is `1 − RGB / 255`. A 160 × 96 map scores local maxima in a 3 × 3
-neighborhood. Multiple anchors in one cell share one prediction. The audit
+The input is `1 − RGB / 255`. The default map is 160 × 96. With `--map-scale 2`,
+the final convolution learns four outputs per channel and cell. Pixel shuffle
+rearranges these into a 320 × 192 map with the same encoder and input resolution.
+Both heads score local maxima in a 3 × 3 neighborhood in their own grids.
+Multiple anchors in one cell share one prediction. The audit
 counts excess anchors separately from cells with adjacent occupied neighbors.
-The heat target is the maximum of Gaussian responses with a width of one cell.
-A focal loss supervises this map. Other losses read the target anchor cells.
+The heat target is the maximum of Gaussian responses with a width of one native
+cell. A focal loss supervises this map. Within one cell of a hidden anchor on the
+default map or two cells on the dense map (square neighborhoods), background
+loss is zero. Visible positives take priority. Other losses read the target anchor
+cells. This exclusion provides no explicit abstention output at inference.
 
 - Anchor coordinates use Smooth L1 with scales 110 horizontally and 100 vertically.
   Each predicted boundary is the cell center plus 0.1 times its predicted offset.
@@ -109,12 +140,17 @@ Select the lowest validation loss, keeping the earliest tie. At that epoch use
 the lowest threshold maximizing validation center F1 on 0.05, 0.10, …, 0.95.
 Score the test partition once. Match the maximum number of valid one-to-one
 anchor pairs per image, then minimize their summed maximum coordinate errors
-in map cells. Geometry, temperature and heat metrics use this same assignment.
+in evaluation cells. Geometry, temperature and heat metrics use this same assignment.
+Both heads use a common tolerance of 1/160 in X and 1/96 in Y, or ±4 input pixels
+on each axis. After matching visible events, exclude all remaining detections
+within that tolerance of any ignored anchor. Report their count separately.
+Threshold selection uses the same rule. A second evaluation halves the tolerance
+on both axes and repeats matching at the fixed threshold (±2 input pixels).
 
 Precision and recall pool detection counts across plots. F1 is twice the number
 matched divided by the total numbers predicted and present, or zero when both
 are empty. Missing predictions fail each applicable pass criterion. For boundary
-accuracy both endpoints must fall within one map cell on each axis under one
+accuracy both endpoints must fall within the evaluation tolerance on each axis under one
 permutation. The baseline uses the predicted center twice. Temperature accuracy
 allows 2 K absolute error. Enthalpy accuracy allows 10% relative error and uses
 the training median positive area fraction as a baseline on the same detections.
@@ -125,11 +161,11 @@ The report groups eligible pairs by the reference shape (peak or glass transitio
 Each pair is counted once as a missed center, a matched center with at least one
 boundary outside tolerance, or a successful pair. The conditional success rate
 excludes missed centers. Select a match under the image to inspect the maximum
-coordinate error in cells for the better assignment. The score uses full
+coordinate error in input pixels for the better assignment. The score uses full
 coordinates before rounding for display.
 
 Average-linkage clustering of eight-value tags with squared distance cutoff 1
-groups detections. Curve counts refer to curves with in-frame anchors. Exact
+groups detections. Curve counts refer to curves with eligible anchors. Exact
 grouping requires no missed or extra anchors and agreement on every pair's
 membership. Pairwise agreement alone uses matched anchors.
 
@@ -138,5 +174,11 @@ The report resamples complete test plots, including their dependent events,
 percentiles give marginal intervals conditional on the fitted model and synthetic
 distribution. Undefined ratios omit zero-denominator replicates. The subgroup
 tables are descriptive, with no hypothesis tests or multiplicity adjustments.
+For comparisons, verify the original predictions against their source metrics
+and rescore them at their stored threshold on the relabelled plots. Hold
+training hyperparameters and splits fixed. Compare masked versus original
+training at 160 × 96, then the two masked heads. Paired differences reuse the
+same sampled seeds for both models and subtract pooled rates within each draw.
+The intervals exclude run-to-run training variability.
 The number of simultaneous mutations and rendering failures can differ between
 groups. Results do not estimate transfer to real plots.
