@@ -1,15 +1,12 @@
-"""Train and evaluate three readers of plots with several events on each curve. Choices use the first rows of events_val only.
+"""Train and evaluate PointNet on DSC event maps.
 
-flat: 9 slots answer events in any order, and a tag per slot says which curve the event is on.
-nested: 3 blocks of 3 slots; a block answers one curve, and its slots the events of that curve.
-map: points on a map at 1/4 of the picture's size, with a tag per point; the number of events is not fixed.
-
-Usage: python -X utf8 train_events.py train ARCH --n-train 30000 --epochs 15 --name NAME
+Usage: python -X utf8 train_events.py train map --name NAME [--n-train N]
        python -X utf8 train_events.py evaluate NAME [--on selection|holdout]
 Writes runs/<name>/{config.json, log.csv, best.pt, selection.csv or holdout.csv}.
 """
 import argparse
 import json
+import math
 import os
 import platform
 import time
@@ -19,25 +16,35 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from benchmark import wilson
-from common import DATA, MAX_EVENTS, ORACLE_COLUMNS, ROOT, load_rgb, metrics
-from models import (MAX_ANSWERS, TAG_SIZE, PointNet, SetNet, align_answers, decode_points, decode_set, event_targets,
-                    find_points, flat_loss, group_by_tags, nested_loss, point_loss, to_numpy_readings)
-from train import save_atomic, to_device
-from train_multi import N_SELECT, load_plots
+from common import MAP_H, MAP_W, ORACLE_COLUMNS, ROOT, boundary_pass, in_image, load_labels, load_rgb, metrics
+from models import (PointNet, align_answers, decode_points, event_targets, find_points, group_by_tags,
+                    point_loss, to_numpy_readings)
 
-ARCHES = {"flat": (lambda: SetNet(k=MAX_ANSWERS, tag=TAG_SIZE), flat_loss),
-          "nested": (lambda: SetNet(k=MAX_ANSWERS), nested_loss),
-          "map": (PointNet, point_loss)}
+N_SELECT = 2000  # first plots of events_val for epoch and threshold selection
 GAP_BINS = [-1, 2, 5, 15, 1000, np.inf]
 GAP_NAMES = ["<2 K", "2-5 K", "5-15 K", ">15 K", "none"]
+
+
+def to_device(tree, device):
+    return {k: v.to(device, non_blocking=True, dtype=torch.float32 if v.is_floating_point() else None)
+            for k, v in tree.items()}
+
+
+def save_atomic(state, path):
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, path)
 
 
 def load_events(split, start=0, stop=None):
     """Labels of plots start..stop-1 of a split, one row per event, with `point_y`: the height of the event's point, as a
     fraction of the whole picture from the bottom."""
-    d = load_plots(split, start, stop)
-    d["point_y"] = d.ax_bottom + (d.event_y - d.ylim0) / (d.ylim1 - d.ylim0) * d.ax_h
+    d = load_labels(split)
+    # Failed seeds leave gaps. Count plots with labels in file order.
+    plot = d.seed.ne(d.seed.shift()).cumsum() - 1
+    selected = (plot >= start) & (plot < (stop if stop is not None else np.inf))
+    d = in_image(d.loc[selected]).reset_index(drop=True)
+    d["plot_id"] = plot[selected].to_numpy() - start
     return d
 
 
@@ -50,24 +57,21 @@ class EventSets(Dataset):
         return len(self.paths)
 
     def __getitem__(self, i):
-        return {"image": torch.from_numpy(load_rgb(DATA / self.paths[i], 384, 640))}, {q: v[i] for q, v in self.t.items()}
+        image = torch.from_numpy(load_rgb(self.paths[i], MAP_H * 4, MAP_W * 4))
+        return {"image": image}, {q: v[i] for q, v in self.t.items()}
 
 
 @torch.no_grad()
-def readings(model, arch, loader, device):
-    """A reader's raw output over a loader, in plot order: (plots, slots) arrays, or for the map one array per point
-    with `plot`, and the ticks per plot."""
+def readings(model, loader, device):
+    """Point detections with their plot indices, plus the ticks of each plot in loader order."""
     model.eval()
     parts, seen = [], 0
     for inputs, _ in loader:
         with torch.autocast("cuda", dtype=torch.float16):
             o = model(to_device(inputs, device))
-        if arch == "map":
-            o = to_numpy_readings({**find_points(o), "x_ticks": o["x_ticks"], "y_ticks": o["y_ticks"]})
-            o["plot"] = o["plot"].astype(np.int64) + seen
-            seen += len(o["x_ticks"])
-        else:
-            o = to_numpy_readings(o)
+        o = to_numpy_readings({**find_points(o), "x_ticks": o["x_ticks"], "y_ticks": o["y_ticks"]})
+        o["plot"] = o["plot"].astype(np.int64) + seen
+        seen += len(o["x_ticks"])
         parts.append(o)
     return {q: np.concatenate([p[q] for p in parts]) for q in parts[0]}
 
@@ -79,31 +83,25 @@ def best_threshold(plot, score, drawn):
     return float(grid[int(np.argmax(right))])
 
 
-def answers_of(arch, r, d, threshold=None):
+def answers_of(r, d, threshold=None):
     """A reader's answers for the plots of labels d, one row per answer, with values and `group`: which curve the reader
     puts it on. The map's threshold is chosen here if not given. Returns the answers and the threshold."""
     oracle = d.groupby("plot_id", sort=False)[ORACLE_COLUMNS].first().reset_index(drop=True)
-    if arch == "map":
-        if threshold is None:
-            threshold = best_threshold(r["plot"], r["score"], d.groupby("plot_id", sort=False).size().to_numpy())
-        pred, keep = decode_points(r, r["x_ticks"], r["y_ticks"], oracle, threshold)
-        pred["group"] = group_by_tags(pred.plot_id.to_numpy(), r["tag"][keep], pred.exists.to_numpy())
-        return pred, threshold
-    pred = decode_set(r, oracle)
-    if arch == "flat":
-        pred["group"] = group_by_tags(pred.plot_id.to_numpy(), r["tag"].reshape(-1, TAG_SIZE), pred.exists.to_numpy())
-    else:
-        pred["group"] = np.where(pred.exists, pred.slot // MAX_EVENTS, -1)
+    if threshold is None:
+        threshold = best_threshold(r["plot"], r["score"], d.groupby("plot_id", sort=False).size().to_numpy())
+    pred, keep = decode_points(r, r["x_ticks"], r["y_ticks"], oracle, threshold)
+    pred["group"] = group_by_tags(pred.plot_id.to_numpy(), r["tag"][keep])
     return pred, threshold
 
 
 def value_checks(t, p):
     """Per event: did each value pass, and does the check apply to it? Frames with the same rows."""
     peak = (t.is_step == 0).to_numpy()
-    ok = {"type": (t.type_id == p.type_id).to_numpy(), "onset": ((p.onset_C - t.onset_C).abs() <= 2).to_numpy(),
+    ok = {"type": (t.type_id == p.type_id).to_numpy(), "boundary": boundary_pass(t, p),
           "peak": ((p.peak_C - t.peak_C).abs() <= 2).to_numpy(), "tg": ((p.tg_C - t.tg_C).abs() <= 2).to_numpy(),
           "dH": ((100 * (p.dH - t.dH) / t.dH).abs() <= 10).to_numpy()}
-    return ok, {"type": np.ones(len(t), dtype=bool), "onset": peak, "peak": peak, "tg": ~peak, "dH": peak}
+    every = np.ones(len(t), dtype=bool)
+    return ok, {"type": every, "boundary": every, "peak": peak, "tg": ~peak, "dH": peak}
 
 
 def plot_results(d, pred, aligned):
@@ -113,10 +111,9 @@ def plot_results(d, pred, aligned):
     t = d.reset_index(drop=True)
     plots = t.groupby("plot_id", sort=False)
     n = len(plots)
-    on = pred[pred.exists]
-    out = pd.DataFrame({"events": plots.size().to_numpy(), "found": np.bincount(on.plot_id, minlength=n),
+    out = pd.DataFrame({"events": plots.size().to_numpy(), "found": np.bincount(pred.plot_id, minlength=n),
                         "curves": plots.curve.nunique().to_numpy(),
-                        "groups": on.groupby("plot_id").group.nunique().reindex(range(n), fill_value=0).to_numpy()})
+                        "groups": pred.groupby("plot_id").group.nunique().reindex(range(n), fill_value=0).to_numpy()})
     group, curve = aligned.group.to_numpy(dtype=float), t.curve.to_numpy()
     pairs, right, answered = np.zeros(n, dtype=int), np.zeros(n, dtype=int), np.zeros(n, dtype=bool)
     for b, idx in plots.indices.items():
@@ -148,26 +145,32 @@ def scores(d, pred):
 
 def score_of(m):
     """One number to pick the best epoch by: the mean of the count, the grouping, the type and the pass rates."""
-    return np.mean([m["count"], m["grouped"], m["type"], m["onset_C_pass"], m["peak_C_pass"], m["dH_pass"], m["tg_pass"]])
+    return np.mean([m["count"], m["grouped"], m["type"], m["boundary_pass"], m["peak_C_pass"], m["dH_pass"], m["tg_pass"]])
+
+
+def check_selection(d):
+    """Both denominators of the physical pass rates must be nonzero for epoch selection."""
+    if not (d.is_step.eq(0).any() and d.is_step.eq(1).any()):
+        raise ValueError("Epoch selection requires both peaks and glass transitions in events_val")
 
 
 def train(a):
     torch.manual_seed(a.seed)
     device = torch.device("cuda")
+    val = load_events("events_val", 0, N_SELECT)
+    check_selection(val)
+    tr = load_events("events_train", 0, a.n_train)
     run = ROOT / "runs" / a.name
     run.mkdir(parents=True, exist_ok=True)
     (run / "config.json").write_text(json.dumps(
         {**vars(a), "torch": torch.__version__, "numpy": np.__version__, "python": platform.python_version()}, indent=2))
-    build, loss_of = ARCHES[a.arch]
-    tr = load_events("events_train", 0, a.n_train)
-    val = load_events("events_val", 0, N_SELECT)
     print(f"train {tr.plot_id.max() + 1} plots, {len(tr)} events; val {val.plot_id.max() + 1} plots, {len(val)} events", flush=True)
     kw = dict(num_workers=a.workers, persistent_workers=True, pin_memory=True, prefetch_factor=4)
     train_loader = DataLoader(EventSets(tr), a.batch, shuffle=True, drop_last=True,
                               generator=torch.Generator().manual_seed(a.seed), **kw)
     val_loader = DataLoader(EventSets(val), a.batch, **{**kw, "num_workers": 4})
 
-    model = build().to(device)
+    model = PointNet().to(device)
     print("parameters", sum(p.numel() for p in model.parameters()), flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.epochs * len(train_loader), pct_start=0.1)
@@ -183,7 +186,7 @@ def train(a):
             opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.float16):
                 o = model(inputs)
-            loss, terms = loss_of(o, targets)
+            loss, terms = point_loss(o, targets)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 20.0)
@@ -194,7 +197,7 @@ def train(a):
             for k, v in terms.items():
                 terms_sum[k] = terms_sum.get(k, 0) + v.item()
         n = len(train_loader)
-        pred, threshold = answers_of(a.arch, readings(model, a.arch, val_loader, device), val)
+        pred, threshold = answers_of(readings(model, val_loader, device), val)
         m = scores(val, pred)
         s = score_of(m)
         row = {"epoch": epoch, "seconds": round(time.time() - t0), "loss": total / n, "val_score": s, **m,
@@ -223,6 +226,17 @@ def gaps(d, same_curve):
     return out
 
 
+def wilson(k, n, z=1.959964):
+    """Wilson score interval for k successes in n trials, as fractions."""
+    if n == 0:
+        return (0.0, 1.0)
+    p = k / n
+    d = 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / d
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return (max(0.0, mid - half), min(1.0, mid + half))
+
+
 def group_row(name, level, d, aligned, plots):
     """Pass rates of one group of events and of the plots they are on, with Wilson 95 % lower bounds for the values."""
     t, p = d.reset_index(drop=True), aligned.reset_index(drop=True)
@@ -243,15 +257,14 @@ def group_row(name, level, d, aligned, plots):
 
 def evaluate(name, on, workers):
     run = ROOT / "runs" / name
-    arch = json.loads((run / "config.json").read_text())["arch"]
     device = torch.device("cuda")
     state = torch.load(run / "best.pt", weights_only=False)
-    print("arch", arch, "best epoch", state["epoch"], "threshold", state["threshold"])
-    model = ARCHES[arch][0]().to(device)
+    print("best epoch", state["epoch"], "threshold", state["threshold"])
+    model = PointNet().to(device)
     model.load_state_dict(state["model"])
     d = load_events("events_val", *((0, N_SELECT) if on == "selection" else (N_SELECT, None)))
     loader = DataLoader(EventSets(d), 64, num_workers=workers, pin_memory=True, prefetch_factor=4)
-    pred, _ = answers_of(arch, readings(model, arch, loader, device), d, state["threshold"])
+    pred, _ = answers_of(readings(model, loader, device), d, state["threshold"])
     aligned = align_answers(d, pred)
     plots = plot_results(d, pred, aligned)
     print("events drawn by found:\n", pd.crosstab(plots.events.rename("drawn"), plots.found).to_string())
@@ -272,7 +285,7 @@ def evaluate(name, on, workers):
     tmp = run / f"{on}.csv.tmp"
     t.to_csv(tmp, index=False)
     os.replace(tmp, run / f"{on}.csv")
-    print(t[["group", "level", "plots", "events", "count_%", "curves_%", "pairs_%", "grouped_%", "type_%", "onset_%", "peak_%",
+    print(t[["group", "level", "plots", "events", "count_%", "curves_%", "pairs_%", "grouped_%", "type_%", "boundary_%", "peak_%",
              "tg_%", "dH_%", "all_%"]].to_string(index=False))
     print("all, Wilson 95 % lower bounds:", t.iloc[0][[c for c in t if c.endswith("_low_%")]].to_dict())
 
@@ -281,7 +294,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="what", required=True)
     tr = sub.add_parser("train")
-    tr.add_argument("arch", choices=ARCHES)
+    tr.add_argument("arch", choices=("map",))
     tr.add_argument("--n-train", type=int, default=30_000)
     tr.add_argument("--epochs", type=int, default=15)
     tr.add_argument("--batch", type=int, default=48)
