@@ -13,7 +13,7 @@ import torch
 from .common import DATA, ROOT, boundary_error
 from .corpus import GeometrySet
 from .geometry_metrics import CELL_LIMIT, evaluate
-from .geometry_reader import calibrate
+from .geometry_reader import calibrate, ignored_predictions
 from .geometry_train import atomic, write_json
 from .models import TAG_SIZE
 
@@ -41,19 +41,34 @@ def pooled(rows):
     return out
 
 
-def intervals(rows, *, resamples=2000, seed=0):
+def intervals(rows, *, resamples=2000, seed=0, baseline=None):
     """Percentile intervals. Each resampled seed carries its entire plot and all its events."""
     rng = np.random.default_rng(seed)
     sample = rng.integers(len(rows), size=(resamples, len(rows)), dtype=np.int32)
     keys = {k for cols in RATES.values() for k in cols}
-    sums = {k: np.array([row[k] for row in rows])[sample].sum(axis=1) for k in keys}
+
+    def totals(items):
+        return {k: np.array([row[k] for row in items])[sample].sum(axis=1) for k in keys}
+
+    def rate(sums, numerator, denoms):
+        total = sum(sums[d] for d in denoms)
+        if len(denoms) == 2:
+            total = np.maximum(1, total)
+        values = np.full(resamples, np.nan)
+        np.divide(len(denoms) * sums[numerator], total, out=values, where=total > 0)
+        return values
+
+    sums = totals(rows)
+    if baseline is not None:
+        if len(baseline) != len(rows):
+            raise ValueError("Paired intervals require equal plot counts")
+        previous = totals(baseline)
     result = {}
     for key, (numerator, *denoms) in RATES.items():
-        total = sum(sums[d] for d in denoms)
-        if key == "f1":
-            total = np.maximum(1, total)
-        good = total > 0
-        values = len(denoms) * sums[numerator][good] / total[good]
+        values = rate(sums, numerator, denoms)
+        if baseline is not None:
+            values -= rate(previous, numerator, denoms)
+        values = values[np.isfinite(values)]
         result[key] = np.quantile(values, [.025, .975]).tolist() if len(values) else None
     return result
 
@@ -82,12 +97,20 @@ def overlay(plot, pred):
     t = plot.targets
     anchors = np.flatnonzero(t["present"])
     ground = {i: points(t, i, t["boundary_valid"][i]) for i in anchors}
-    matched, extra, details = [], [], []
+    matched, extra, details, skipped, hidden = [], [], [], [], []
+    if "hidden" in t:
+        for i, index in np.argwhere(t["hidden"] & t["inside_image"] & t["known"]):
+            p = points(t, i)[index]
+            hidden.append([*p, int(index != 0), bool(t["occluded"][i, index])])
     totals = [int(((t["is_step"][anchors] == step) & (t["boundary_valid"][anchors] > 0)).sum())
               for step in (0, 1)]
-    for j, reading in enumerate(calibrate([plot], pred)):
+    answers = calibrate([plot], pred)
+    ignore = ignored_predictions(plot, pred, answers)
+    for j, reading in enumerate(answers):
         detection = points(pred, j)
-        if reading is None:
+        if ignore[j]:
+            skipped.append(detection[0])
+        elif reading is None:
             extra.append(detection)
         else:
             i = reading["event_row"]
@@ -96,7 +119,8 @@ def overlay(plot, pred):
             error = (float(boundary_error(t["boundaries"][i], pred["boundaries"][j]))
                      if t["boundary_valid"][i] else None)
             details.append([int(t["is_step"][i]), error])
-    return dict(matched=matched, missed=list(ground.values()), extra=extra, details=details, pair_totals=totals)
+    return dict(matched=matched, missed=list(ground.values()), extra=extra, details=details, pair_totals=totals,
+                hidden=hidden, skipped=skipped)
 
 
 def pair_diagnostics(views, scores):
@@ -137,7 +161,15 @@ def strata(keys, events, panels, warned):
             "Есть предупреждения" if warned else "Без предупреждений")
 
 
-def analyze_test(test, run, out, config, result):
+def check_metrics(measured, saved):
+    for key, value in measured.items():
+        if key in ("ignored_anchors", "ignored_predictions") and key not in saved and value == 0:
+            continue
+        if value != saved[key]:
+            raise ValueError(f"Metric differs after reading saved predictions: {key}")
+
+
+def analyze_test(test, run, out, config, result, *, per_plot=None, strict=False):
     if test.fingerprint != result["test_fingerprint"]:
         raise ValueError("Wrong test split")
     threshold = result["threshold"]
@@ -154,6 +186,8 @@ def analyze_test(test, run, out, config, result):
                     predictions.append(pred)
                     score = evaluate([plot], [pred], threshold, config["area_baseline"])
                     rows.append(score)
+                    if per_plot is not None:
+                        per_plot[plot.seed] = score
                     n, panels = len(rec["selected_extra"]), 1 + len(rec.get("panels", ()))
                     warned = bool(rec.get("layout_warnings"))
                     for group in strata(rec["selected_extra"], score["present"], panels, warned):
@@ -165,20 +199,31 @@ def analyze_test(test, run, out, config, result):
         if next(plots, None) is not None or next(records, None) is not None:
             raise ValueError("Unexpected plots or predictions")
     measured = evaluate(all_plots, predictions, threshold, config["area_baseline"])
-    for key, value in measured.items():
-        if value != result["geometry"][key]:
-            raise ValueError(f"Metric differs after reading saved predictions: {key}")
-    return dict(groups={k: pooled(v) for k, v in groups.items()}, intervals=intervals(rows),
-                boundary_groups=pair_diagnostics(views, measured), cell_limit=float(CELL_LIMIT)), views
+    check_metrics(measured, result["geometry"])
+    analysis = dict(groups={k: pooled(v) for k, v in groups.items()}, intervals=intervals(rows),
+                    boundary_groups=pair_diagnostics(views, measured), cell_limit=float(CELL_LIMIT))
+    if strict or config.get("map_scale", 1) == 2:
+        native = evaluate(all_plots, predictions, threshold, config["area_baseline"], map_scale=2)
+        if config.get("map_scale", 1) == 2 and native != result["native_geometry"]:
+            raise ValueError("Inconsistent native grid metrics")
+        analysis["strict_geometry"] = native
+    if (sum(len(v["extra"]) + len(v["matched"]) for v in views) != measured["predicted"]
+            or sum(len(v["skipped"]) for v in views) != measured["ignored_predictions"]):
+        raise ValueError("Inconsistent display masks")
+    return analysis, views
+
+
+def history(run):
+    with (run / "log.csv").open(newline="", encoding="utf-8") as f:
+        return [{key: float(r[key]) for key in ("epoch", "seconds", "loss", "val_loss", "f1", "boundary_pass",
+                                                "dH_pass", "threshold")} for r in csv.DictReader(f)]
 
 
 def build(run, out):
     config = json.loads((run / "config.json").read_bytes())
     result = json.loads((run / "test.json").read_bytes())
     audit = json.loads((out / "dataset.json").read_bytes())
-    with (run / "log.csv").open(newline="", encoding="utf-8") as f:
-        log = [{key: float(r[key]) for key in ("epoch", "seconds", "loss", "val_loss", "f1", "boundary_pass",
-                                               "dH_pass", "threshold")} for r in csv.DictReader(f)]
+    log = history(run)
     for name in ("train", "val", "test"):
         expected = (config if name != "test" else result)[name + "_fingerprint"]
         if audit["splits"][name]["fingerprint"] != expected:
@@ -188,8 +233,12 @@ def build(run, out):
     summary = dict(config=config, audit=audit["splits"], log=log, result=result,
                    updates=update_count(run, config), **analysis)
     write_json(out / "report.json", summary)
+    write_page(out, dict(**summary, views=views))
+
+
+def write_page(out, contents):
     template = (Path(__file__).parent / "templates/geometry_report.html").read_text(encoding="utf-8")
-    body = json.dumps(dict(**summary, views=views), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    body = json.dumps(contents, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     with atomic(out / "index.html") as f:
         f.write(template.replace("/*REPORT*/null", body.replace("<", "\\u003c")))
     print(out / "index.html")
