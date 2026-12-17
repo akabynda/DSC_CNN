@@ -16,10 +16,10 @@ import numpy as np
 from filelock import FileLock
 
 from . import synthesis as gen
+from .geometry import VISIBILITY_POLICY
 
 FILES = ("plots.jsonl", "labels.csv", "targets.npz", "rgb.zip", "failed.jsonl")
-FLAGS = {f"{p}_{flag}" for p in ("peak", "tg", "onset", "start", "end", "left", "right")
-         for flag in ("hidden", "occluded")}
+FLAGS = {f"{p}_hidden" for p in ("peak", "tg", "onset", "start", "end", "left", "right")}
 
 
 def _code_digest():
@@ -40,14 +40,14 @@ def _description(source):
             or base["extras"] != list(gen.EXTRAS) or base["shape"] != [4 * gen.MAP_H, 4 * gen.MAP_W, 3]):
         raise ValueError(f"Incompatible source dataset at {source}")
     if not FLAGS.issubset(gen.COLUMNS):
-        raise ValueError("The generator must export hidden and occluded point labels")
+        raise ValueError("The generator must export hidden point labels")
     splits = base["plan"]["splits"]
     if not splits or set(splits) - {"train", "val", "test"}:
         raise ValueError("Expected named geometry splits")
     provenance = dict(dataset=gen.digest(source / "dataset.json"), versions=base["versions"],
                       splits={s: gen.digest(source / s / "manifest.json") for s in splits},
                       code_sha256=_code_digest())
-    return {**base, "versions": gen.versions(), "relabel": provenance}
+    return {**base, "versions": gen.versions(), "visibility": VISIBILITY_POLICY, "relabel": provenance}
 
 
 def _check_files(path, meta):
@@ -59,8 +59,8 @@ def _check_files(path, meta):
 def _check_masks(path):
     with np.load(path / "targets.npz", allow_pickle=False) as t:
         n = len(t["present"])
-        if (not {"hidden", "occluded", "ignored", "visibility_known"}.issubset(t.files)
-                or t["hidden"].shape != (n, 3) or t["occluded"].shape != (n, 3)
+        if (not {"hidden", "ignored", "visibility_known", "endpoint_valid"}.issubset(t.files) or "occluded" in t
+                or t["hidden"].shape != (n, 3) or t["endpoint_valid"].shape != (n, 2)
                 or t["ignored"].shape != (n,) or t["visibility_known"].shape != (n,)
                 or not t["visibility_known"].all()):
             raise ValueError(f"Missing visibility targets in {path}")
@@ -134,6 +134,8 @@ def _render(seed):
 
 def _check_scene(plan, old, new, archive, rgb_hash):
     seed = old["seed"]
+    if new["image"].get("visibility") != VISIBILITY_POLICY:
+        raise ValueError(f"Missing current visibility policy at seed {seed}")
     if (any(new[k] != old[k] for k in ("seed", "path", "config_sha256", "selected_extra", "applied_keys"))
             or old["selected_extra"] != gen.selection(plan, seed)
             or new["image"]["sha256"] != old["image"]["sha256"]

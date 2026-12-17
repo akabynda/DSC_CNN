@@ -179,12 +179,24 @@ def huber(pred, target, scale, mask=None):
     return (loss * mask).sum() / mask.sum().clamp(min=1)
 
 
-def boundary_loss(pred, target, present):
-    """Choose one of two assignments per event, preserving each (x, y) as a unit."""
+def boundary_loss(pred, target, present, endpoint_valid=None):
+    """One loss per eligible event. A single observed point may match either prediction."""
+    if endpoint_valid is not None:
+        valid = endpoint_valid.bool()
+        present = present * valid.any(dim=-1)
+        target = torch.where(valid.unsqueeze(-1), target, 0.)
     scale = pred.new_tensor([X_SCALE, Y_SCALE])
     direct = F.smooth_l1_loss(pred * scale, target * scale, reduction="none")
     swapped = F.smooth_l1_loss(pred * scale, target.flip(-2) * scale, reduction="none")
     best = torch.minimum(direct.mean(dim=(-2, -1)), swapped.mean(dim=(-2, -1)))
+    if endpoint_valid is not None:
+        # Compare whole points. Equal costs choose the lexicographically first prediction.
+        first = torch.where(valid[..., 0], direct[..., 0, :].mean(-1), swapped[..., 0, :].mean(-1))
+        second = torch.where(valid[..., 0], swapped[..., 1, :].mean(-1), direct[..., 1, :].mean(-1))
+        a, b = pred.unbind(dim=-2)
+        left = (a[..., 0] < b[..., 0]) | ((a[..., 0] == b[..., 0]) & (a[..., 1] <= b[..., 1]))
+        single = torch.where((first < second) | ((first == second) & left), first, second)
+        best = torch.where(valid.all(dim=-1), best, single)
     return (best * present).sum() / present.sum().clamp(min=1)
 
 
@@ -261,13 +273,14 @@ def point_loss(o, t):
     on = t["present"]
     ignore = ignored_cells(row, col, t["ignored"], h, w) if "ignored" in t else None
     peak = on * (1 - t["is_step"])
-    pair_mask = on * t.get("boundary_valid", 1)
+    endpoints = t.get("endpoint_valid")
+    pair_mask = on if endpoints is not None else on * t.get("boundary_valid", 1)
     area_mask = peak * t.get("area_valid", 1)
     shape = bce(v["is_step"], t["is_step"], reduction="none") * on + bce(v["visual_up"], t["visual_up"], reduction="none") * peak
     terms = {"heat": focal_loss(m[:, 0], point_heat(row, col, on, h, w), ignore),
              "event": huber(v["event_frac"], t["event_frac"], X_SCALE, on),
              "point_y": huber(v["point_y"], t["point_y"], Y_SCALE, on),
-             "boundary": boundary_loss(v["boundaries"], t["boundaries"], pair_mask),
+             "boundary": boundary_loss(v["boundaries"], t["boundaries"], pair_mask, endpoints),
              "area": huber(v["log_area"] + LOG_AREA_CENTER, t["log_area"], 25, area_mask),
              "shape": shape.sum() / on.sum().clamp(min=1), "tag": tag_loss(v["tag"], t["curve"], on > 0)}
     # Only the single-scale reader supervises a shared pair of ticks per axis.

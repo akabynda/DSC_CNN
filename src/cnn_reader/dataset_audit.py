@@ -38,19 +38,25 @@ def visibility_stats(t, counts):
     hidden = t["hidden"]
     visible = in_frame & ~hidden
     active = visible[:, 0]
-    paired = visible.all(axis=1)
+    legacy = "occluded" in t
+    endpoints = active[:, None] & visible[:, 1:]
+    paired = endpoints.all(axis=1)
     masked = in_frame[:, 0] & hidden[:, 0]
     valid_area = paired & (t["area_frac"] > 0) & (t["is_step"] == 0)
     if (not np.array_equal(t["present"], active) or not np.array_equal(t["ignored"], masked)
             or not np.array_equal(t["boundary_valid"], paired) or not np.array_equal(t["area_valid"], valid_area)
-            or np.any(t["occluded"] & ~hidden)):
+            or legacy and np.any(t["occluded"] & ~hidden)
+            or not legacy and ("endpoint_valid" not in t or not np.array_equal(t["endpoint_valid"], endpoints))):
         raise ValueError("Cached supervision disagrees with visibility flags")
     counts["visibility_labels"] += len(active)
     counts["ignored_anchors"] += int(masked.sum())
-    counts["occluded_anchors"] += int((in_frame[:, 0] & t["occluded"][:, 0]).sum())
-    counts["visible_under_cover"] += int((active & t["covered"][:, 0]).sum())
     counts["hidden_endpoints"] += int((in_frame[:, 1:] & hidden[:, 1:]).sum())
-    counts["occluded_endpoints"] += int((in_frame[:, 1:] & t["occluded"][:, 1:]).sum())
+    if legacy:
+        counts["occluded_anchors"] += int((in_frame[:, 0] & t["occluded"][:, 0]).sum())
+        counts["occluded_endpoints"] += int((in_frame[:, 1:] & t["occluded"][:, 1:]).sum())
+        counts["visible_under_cover"] += int((active & t["covered"][:, 0]).sum())
+    else:
+        counts["single_boundaries"] += int((endpoints.sum(axis=1) == 1).sum())
     counts["lost_anchor_pairs"] += int((in_frame.all(axis=1) & ~active).sum())
     counts["lost_endpoint_pairs"] += int((in_frame.all(axis=1) & active & ~paired).sum())
 
@@ -144,8 +150,9 @@ def check_split(folder, plan, seen):
                 x, y = t["event_frac"], t["point_y"]
                 present = t["present"] > 0
                 counts["usable_areas"] += int((present & (t["area_valid"] > 0)).sum())
-                counts["covered_pairs"] += int((present & (t["boundary_valid"] > 0)
-                                                 & t["covered"][:, 1:].any(axis=1)).sum())
+                if "covered" in t:
+                    counts["covered_pairs"] += int((present & (t["boundary_valid"] > 0)
+                                                     & t["covered"][:, 1:].any(axis=1)).sum())
                 for start, end in zip(t["offsets"][:-1], t["offsets"][1:], strict=True):
                     on = present[start:end]
                     extra, near = density(x[start:end][on], y[start:end][on])

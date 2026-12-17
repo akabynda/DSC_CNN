@@ -20,7 +20,7 @@ from filelock import FileLock
 from PIL import Image
 
 from .common import MAP_H, MAP_W, ROOT
-from .geometry import check_original, iter_plots
+from .geometry import VISIBILITY_POLICY, check_original, iter_plots
 
 sys.path.insert(0, str(ROOT / "dsc-read-bench"))
 from dscgen import MUTATORS, PlotFailed, load, make_plot
@@ -55,6 +55,8 @@ def render(job):
         scene = make_plot(BASE.only([*FIXED, *keys]), seed, strict=False)
         name = f"originals/{seed}{scene.image.ext}"
         rec = record(scene, name)
+        if rec["image"].get("visibility") != VISIBILITY_POLICY:
+            raise ValueError(f"Unexpected generator visibility policy at seed {seed}")
         table = rows(scene, name, COLUMNS)
     except PlotFailed as exc:
         return dict(seed=seed, keys=keys, error=str(exc))
@@ -141,7 +143,7 @@ def prepare(folder, plan):
         if not 0 <= a < b <= 2**32 or any(a < end and start < b for start, end in spans):
             raise ValueError("Invalid or overlapping seed ranges (including retry budgets)")
         spans.append((a, b))
-    description = dict(format=FORMAT, plan=plan, fixed=list(FIXED), extras=list(EXTRAS),
+    description = dict(format=FORMAT, plan=plan, fixed=list(FIXED), extras=list(EXTRAS), visibility=VISIBILITY_POLICY,
                        versions=versions(), shape=[MAP_H * 4, MAP_W * 4, 3])
     folder.mkdir(exist_ok=True, parents=True)
     provenance = folder / "dataset.json"

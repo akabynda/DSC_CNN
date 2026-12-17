@@ -10,7 +10,7 @@ from scipy.spatial import cKDTree
 
 from .common import MAP_H, MAP_W, load_rgb
 from .geometry import iter_plots, pad_targets
-from .models import LOG_AREA_CENTER, match_centers
+from .models import LOG_AREA_CENTER, X_SCALE, Y_SCALE, match_centers
 
 # The same allowance for a rounded float32 coordinate as models.match_centers.
 CELL_LIMIT = 1 + np.finfo(np.float32).eps * max(MAP_W, MAP_H)
@@ -67,12 +67,34 @@ def ignored_predictions(plot, detections, answers, *, map_scale=1):
     return inside & np.array([answer is None for answer in answers], dtype=bool)
 
 
+def single_prediction_index(pair, target):
+    """Match one visible point in image fractions by mean Smooth L1, breaking ties by X then Y."""
+    pair, target = np.asarray(pair), np.asarray(target)
+    if pair.shape != (2, 2) or target.shape != (2,):
+        raise ValueError("Expected two predicted points and one visible target")
+    if not np.isfinite(pair).all() or not np.isfinite(target).all():
+        raise ValueError("Non-finite boundary point")
+    scale = np.array([X_SCALE, Y_SCALE], dtype=np.result_type(pair, target, np.float32))
+    delta = np.abs(pair * scale - target * scale)
+    cost = np.where(delta < 1, 0.5 * delta**2, delta - 0.5).mean(axis=1)
+    return int(np.lexsort((pair[:, 1], pair[:, 0], cost))[0])
+
+
+def single_boundary_match(targets, row, pair):
+    """Return the sole visible reference point and the prediction assigned to it."""
+    target, = targets["boundaries"][row, targets["endpoint_valid"][row]]
+    return target, pair[single_prediction_index(pair, target)]
+
+
 def calibrate(plots, detections, *, map_scale=1):
     """Join NumPy find_points results to ideal line metadata by anchor position alone.
 
     The result has one entry per detection. None denotes an unmatched detection, including
     any hidden-center responses that ignored_predictions removes from evaluation.
     event_row indexes plot.truth, which also holds the event's original per-curve index.
+    Reference masks suppress unavailable physical answers after matching. For one visible
+    boundary, boundary_C contains just its matched temperature. Raw detections are unchanged
+    and have no access to those masks.
     """
     check_map_scale(map_scale)
     result = [None] * len(detections["plot"])
@@ -91,11 +113,17 @@ def calibrate(plots, detections, *, map_scale=1):
         for i, j in zip(present[true], answers[pred], strict=True):
             o = plot.oracle[i]
             step = detections["is_step"][j] > 0
+            bounds = heat = None
+            if t["boundary_valid"][i]:
+                bounds = tuple(o.temperature(*p) for p in detections["boundaries"][j])
+            elif "endpoint_valid" in t and t["endpoint_valid"][i].any():
+                _, point = single_boundary_match(t, i, detections["boundaries"][j])
+                bounds = (o.temperature(*point),)
+            if not step and t["area_valid"][i]:
+                heat = o.enthalpy(10.0 ** (float(detections["log_area"][j]) + LOG_AREA_CENTER))
             result[j] = dict(seed=plot.seed, event_row=int(i),
                              type_id=o.type_id(step, detections["visual_up"][j] > 0),
-                             center_C=o.temperature(*xy[j]),
-                             boundary_C=tuple(o.temperature(*p) for p in detections["boundaries"][j]),
-                             dH=None if step else o.enthalpy(10.0 ** (float(detections["log_area"][j]) + LOG_AREA_CENTER)))
+                             center_C=o.temperature(*xy[j]), boundary_C=bounds, dH=heat)
     return result
 
 

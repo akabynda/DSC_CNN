@@ -56,6 +56,15 @@ class GeometrySet:
                     raise ValueError(f"Missing visibility flags in {path}")
                 t = {k: data[k].astype(np.int64 if k == "curve" else np.float32, copy=False)
                      for k in LOSS_KEYS if k != "ignored" or k in data}
+                if "endpoint_valid" in data:
+                    endpoints = data["endpoint_valid"]
+                    if (endpoints.shape != (offsets[-1], 2) or endpoints.dtype != bool
+                            or not np.array_equal(endpoints.all(axis=1), t["boundary_valid"])
+                            or np.any(endpoints & (t["present"][:, None] == 0))):
+                        raise ValueError(f"Inconsistent usable endpoints in {path}")
+                    t["endpoint_valid"] = endpoints
+                elif "hidden" in data and "occluded" not in data:
+                    raise ValueError(f"Missing endpoint masks in {path}")
                 if "ignored" not in t:
                     if "hidden" in data or "relabel" in desc:
                         raise ValueError(f"Missing ignore mask in {path}")

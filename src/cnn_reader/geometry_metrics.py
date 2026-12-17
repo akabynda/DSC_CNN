@@ -3,9 +3,9 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
-from .common import boundary_error
+from .common import MAP_H, MAP_W, boundary_error
 from .geometry_reader import (CELL_LIMIT, calibrate, center_candidates, check_map_scale,
-                              ignored_predictions, ignored_zone)
+                              ignored_predictions, ignored_zone, single_boundary_match)
 from .models import group_by_tags, match_centers
 
 GRID = np.arange(1, 20) / 20
@@ -72,11 +72,15 @@ def _grouping(counts, curves, on, kept, i, j):
     counts["curves_right"] += len(np.unique(curves[on])) == len(np.unique(group))
 
 
-def _measure(plot, kept, counts, errors, area_baseline, map_scale):
+def _measure(plot, kept, counts, errors, area_baseline, map_scale, by_type):
     t = plot.targets
     on = t["present"] > 0
     step = t["is_step"] > 0
     boundary = on & (t["boundary_valid"] > 0)
+    single = None
+    if "endpoint_valid" in t:
+        single = on & (t["endpoint_valid"].sum(axis=1) == 1)
+        counts["single_boundaries"] += int(single.sum())
     area = on & ~step & (t["area_valid"] > 0)
     for row in np.flatnonzero(area):
         heat = plot.truth[row]["dH"]
@@ -104,6 +108,13 @@ def _measure(plot, kept, counts, errors, area_baseline, map_scale):
     centers = _xy(kept)[j[have_pair]]
     errors["boundary"].extend(map_scale * boundary_error(truth, pair))
     errors["boundary_baseline"].extend(map_scale * boundary_error(truth, np.repeat(centers[:, None], 2, axis=1)))
+    if by_type:
+        # Record the reference type in the same order as the errors, after matching all centers.
+        for key, eligible in (("boundary", boundary), ("single_boundary", single)):
+            if eligible is not None:
+                counts[key, False] += int((eligible & ~step).sum())
+                counts[key, True] += int((eligible & step).sum())
+                errors[key + "_is_step"].extend(step[i[eligible[i]]])
 
     for row, q in zip(i, j, strict=True):
         target, answer = plot.truth[row], answers[q]
@@ -112,6 +123,9 @@ def _measure(plot, kept, counts, errors, area_baseline, map_scale):
         delta = abs(answer["center_C"] - target[key])
         errors["center"].append(delta)
         errors["tg" if step[row] else "peak_C"].append(delta)
+        if single is not None and single[row]:
+            ref, point = single_boundary_match(t, row, kept["boundaries"][q])
+            errors["single_boundary"].append(map_scale * (np.abs(point - ref) * [MAP_W, MAP_H]).max())
         if area[row]:
             counts["areas_matched"] += 1
             if answer["dH"] is None:  # Peak classified as Tg. No heat value is reported.
@@ -127,16 +141,18 @@ def _rate(n, total):
     return n / total if total else None
 
 
-def evaluate(plots, predictions, threshold, area_baseline=None, *, map_scale=1):
+def evaluate(plots, predictions, threshold, area_baseline=None, *, map_scale=1, boundary_groups=None):
     """Score present anchors. Misses fail all applicable tests. Errors require a matched value.
 
     Unmatched predictions inside a hidden anchor's gate do not count as false positives.
     map_scale=1 uses a common 160 x 96 gate. map_scale=2 scores in 320 x 192 cells.
     Both boundary points must fit within one map cell under the same permutation.
+    Single visible boundaries use the same gate after assignment by Smooth L1.
     Boundary error is the worst coordinate error in that pairing, in cells. The baseline
     puts both points at the detected center. The optional training median area_frac is
     converted on the same line and only when the model reports a peak. Undefined rates
     and errors are None. As in the direct reader, F1 is zero for no targets or detections.
+    Pass an empty dict as boundary_groups to collect outcomes by reference type.
     """
     check_map_scale(map_scale)
     if not 0 <= threshold <= 1:
@@ -149,7 +165,7 @@ def evaluate(plots, predictions, threshold, area_baseline=None, *, map_scale=1):
         kept = {key: values[keep] for key, values in p.items()}
         if not all(np.isfinite(v).all() for v in kept.values()):
             raise ValueError(f"{plot.path}: non-finite detection")
-        _measure(plot, kept, counts, errors, area_baseline, map_scale)
+        _measure(plot, kept, counts, errors, area_baseline, map_scale, boundary_groups is not None)
 
     out = {k: counts[k] for k in (
         "plots", "empty_plots", "events", "present", "peaks", "steps", "boundaries", "areas",
@@ -164,18 +180,31 @@ def evaluate(plots, predictions, threshold, area_baseline=None, *, map_scale=1):
                grouped=_rate(counts["grouped_right"], counts["plots"]),
                pairs=_rate(counts["pairs_right"], counts["pairs_total"]),
                type=_rate(counts["type_correct"], counts["present"]))
-    for key, denominator, limit in (("center", "present", 2), ("peak_C", "peaks", 2), ("tg", "steps", 2),
-                                    ("boundary", "boundaries", CELL_LIMIT),
-                                    ("boundary_baseline", "boundaries", CELL_LIMIT),
-                                    ("dH", "areas", 10), ("dH_baseline", "areas", 10)):
+    metrics = (("center", "present", 2), ("peak_C", "peaks", 2), ("tg", "steps", 2),
+               ("boundary", "boundaries", CELL_LIMIT), ("boundary_baseline", "boundaries", CELL_LIMIT),
+               ("dH", "areas", 10), ("dH_baseline", "areas", 10))
+    if "single_boundaries" in counts:
+        out["single_boundaries"] = counts["single_boundaries"]
+        metrics += (("single_boundary", "single_boundaries", CELL_LIMIT),)
+    for key, denominator, limit in metrics:
         e = np.asarray(errors[key])
         if not np.isfinite(e).all():
             raise ValueError(f"Non-finite {key} error")
         heat = key.startswith("dH")
-        statistic = "medape" if heat else "mae_cells" if key.startswith("boundary") else "mae"
+        statistic = "medape" if heat else "mae_cells" if "boundary" in key else "mae"
         out[key + "_" + statistic] = float(np.median(e) if heat else e.mean()) if len(e) else None
         out[key + "_measured"] = len(e)
-        correct = int((e <= limit).sum())
+        passed = e <= limit
+        correct = int(passed.sum())
+        if boundary_groups is not None and key in ("boundary", "single_boundary"):
+            is_step = np.asarray(errors[key + "_is_step"], dtype=bool)
+            groups = {}
+            for step, name in ((False, "peak"), (True, "tg")):
+                total = counts[key, step]
+                hits = passed[is_step == step]
+                groups[name] = dict(total=total, missed=total - len(hits), outside=int((~hits).sum()),
+                                    correct=int(hits.sum()))
+            boundary_groups[key + "_groups"] = groups
         if key == "dH_baseline" and area_baseline is None:
             out[key + "_correct"] = out[key + "_pass"] = None
         else:

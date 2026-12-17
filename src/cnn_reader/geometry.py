@@ -14,6 +14,7 @@ from .common import TYPES
 AREA_FIELDS = ("area_px2", "area_frac", "area_axes_frac")
 CORNERS = ("tl", "tr", "br", "bl")
 FLAGS = ("inside_image", "inside_box", "covered")
+VISIBILITY_POLICY = "opaque-blocks-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +107,7 @@ def _calibration(panel, line, boxes, width, height):
                   units["exo_up"], line["direction"])
 
 
-def _events(record):
+def events(record):
     """Follow dscgen.labels.rows, including return branches but excluding axes without row output."""
     for panel in [record, *record.get("panels", [])]:
         boxes = {(p["axis"], p["name"].split("_")[1]): (p["x"], p["y"])
@@ -188,34 +189,40 @@ def _point(row, points, name, width, height):
     return xy, (known, *flags)
 
 
-def _visibility(row, ref, name, labelled, uniform):
+def _visibility(row, ref, name, labelled, uniform, blocks):
     """Keep earlier datasets readable, but never silently accept partial visibility labels."""
     ref = ref or {}
-    pair = ("hidden", "occluded")
-    values = tuple(_flag(row.get(f"{name}_{key}")) for key in pair)
+    keys = ("hidden",) if blocks else ("hidden", "occluded")
+    values = tuple(_flag(row.get(f"{name}_{key}")) for key in keys)
     if not labelled:
         if any(v is not None for v in values):
             raise ValueError(f"{row['path']}: missing {name} visibility in JSON")
         return False, False
-    if (any(f"{name}_{key}" not in row for key in pair)
-            or ref and not all(key in ref for key in pair)
-            or values != tuple(ref.get(k) for k in pair)):
+    if (any(f"{name}_{key}" not in row for key in keys)
+            or ref and not all(key in ref for key in keys)
+            or blocks and ("occluded" in ref or f"{name}_occluded" in row)
+            or values != tuple(ref.get(k) for k in keys)):
         raise ValueError(f"{row['path']}: inconsistent {name} visibility")
-    hidden, occluded = values
+    hidden = values[0]
+    occluded = ref.get("occluded")
     if ref:
-        visible = (not uniform and ref.get("inside_image") and ref.get("inside_box") and ref.get("in_recording")
-                   and not ref.get("in_break") and occluded is False)
-        if hidden is None or hidden == bool(visible):
+        on_plot = (not uniform and ref.get("inside_image") and ref.get("inside_box")
+                   and ref.get("in_recording") and not ref.get("in_break"))
+        if (hidden is None or not hidden and not on_plot
+                or not blocks and hidden == bool(on_plot and occluded is False)):
             raise ValueError(f"{row['path']}: invalid {name} visibility")
     return bool(hidden), bool(occluded)
 
 
-def _targets(n):
+def _targets(n, *, blocks=False):
     """Finite placeholders are accompanied by masks. Flag columns are anchor, a, b."""
     out = {k: np.zeros(n, dtype=np.float32)
            for k in ("present", "ignored", "boundary_valid", "area_valid", "visual_up", "is_step")}
     out.update({k: np.zeros(n) for k in ("event_frac", "point_y", "area_frac", "log_area")})
-    out.update({k: np.zeros((n, 3), dtype=bool) for k in ("known", *FLAGS, "hidden", "occluded")})
+    keys = ("known", "inside_image", "hidden") if blocks else ("known", *FLAGS, "hidden", "occluded")
+    out.update({k: np.zeros((n, 3), dtype=bool) for k in keys})
+    if blocks:
+        out["endpoint_valid"] = np.zeros((n, 2), dtype=bool)
     out["visibility_known"] = np.zeros(n, dtype=bool)
     return dict(out, drawn=np.ones(n, dtype=bool), boundaries=np.zeros((n, 2, 2)), curve=np.zeros(n, dtype=np.int64))
 
@@ -226,9 +233,13 @@ def make_plot(record, rows, *, allow_missing_area=False):
     if width <= 0 or height <= 0:
         raise ValueError(f"{record['path']}: invalid final image size")
     rows = list(rows)
-    targets = _targets(len(rows))
+    policy = record["image"].get("visibility")
+    if policy not in (None, VISIBILITY_POLICY):
+        raise ValueError(f"Unknown visibility policy {policy!r}")
+    blocks = policy == VISIBILITY_POLICY
+    targets = _targets(len(rows), blocks=blocks)
     truth, oracles, groups = [], [], {}
-    for i, (row, info) in enumerate(zip(rows, _events(record), strict=True)):
+    for i, (row, info) in enumerate(zip(rows, events(record), strict=True)):
         line, event, boxes, oracle = info
         ids = _check_row(record, row, line, event, boxes, oracle)
         oracles.append(oracle)
@@ -247,26 +258,33 @@ def make_plot(record, rows, *, allow_missing_area=False):
             targets["log_area"][i] = math.log10(area)
 
         names = ("tg" if step else "peak", "start", "end")
-        labelled = any("hidden" in p or "occluded" in p for p in ref["points"].values() if p)
+        labelled = blocks or any("hidden" in p or "occluded" in p for p in ref["points"].values() if p)
         targets["visibility_known"][i] = labelled
         for j, name in enumerate(names):
             xy, flags = _point(row, ref["points"], name, width, height)
-            hidden, occluded = _visibility(row, ref["points"][name], name, labelled, record["image"].get("uniform"))
+            hidden, occluded = _visibility(row, ref["points"][name], name, labelled,
+                                           record["image"].get("uniform"), blocks)
             targets["hidden"][i, j] = hidden
-            targets["occluded"][i, j] = occluded
+            if not blocks:
+                targets["occluded"][i, j] = occluded
             if j == 0:
                 targets["event_frac"][i], targets["point_y"][i] = xy
             else:
                 targets["boundaries"][i, j - 1] = xy
             for k, flag in zip(("known", *FLAGS), flags):
-                targets[k][i, j] = bool(flag)
+                if k in targets:
+                    targets[k][i, j] = bool(flag)
         available = targets["known"][i] & targets["inside_image"][i]
         targets["ignored"][i] = available[0] and targets["hidden"][i, 0]
         visible = available & ~targets["hidden"][i]
         targets["present"][i] = visible[0]
-        targets["boundary_valid"][i] = visible[1:].all() and not targets["hidden"][i, 0]
-        # A full-peak integral is only supervised when its entire reference triplet is available.
-        if labelled and not visible.all():
+        if blocks:
+            targets["endpoint_valid"][i] = visible[0] & visible[1:]
+            pair = visible.all()
+        else:
+            pair = visible[1:].all() and not targets["hidden"][i, 0]
+        targets["boundary_valid"][i] = pair
+        if labelled and not pair:
             targets["area_valid"][i] = 0
         truth.append(dict(ids, axis=line["axis"], event=event["type"], type_id=TYPES.index(event["type"]),
                           start_C=_number(row["start_C"]), end_C=_number(row["end_C"]),
