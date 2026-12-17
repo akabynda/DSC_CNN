@@ -188,12 +188,35 @@ def _point(row, points, name, width, height):
     return xy, (known, *flags)
 
 
+def _visibility(row, ref, name, labelled, uniform):
+    """Keep earlier datasets readable, but never silently accept partial visibility labels."""
+    ref = ref or {}
+    pair = ("hidden", "occluded")
+    values = tuple(_flag(row.get(f"{name}_{key}")) for key in pair)
+    if not labelled:
+        if any(v is not None for v in values):
+            raise ValueError(f"{row['path']}: missing {name} visibility in JSON")
+        return False, False
+    if (any(f"{name}_{key}" not in row for key in pair)
+            or ref and not all(key in ref for key in pair)
+            or values != tuple(ref.get(k) for k in pair)):
+        raise ValueError(f"{row['path']}: inconsistent {name} visibility")
+    hidden, occluded = values
+    if ref:
+        visible = (not uniform and ref.get("inside_image") and ref.get("inside_box") and ref.get("in_recording")
+                   and not ref.get("in_break") and occluded is False)
+        if hidden is None or hidden == bool(visible):
+            raise ValueError(f"{row['path']}: invalid {name} visibility")
+    return bool(hidden), bool(occluded)
+
+
 def _targets(n):
     """Finite placeholders are accompanied by masks. Flag columns are anchor, a, b."""
     out = {k: np.zeros(n, dtype=np.float32)
-           for k in ("present", "boundary_valid", "area_valid", "visual_up", "is_step")}
+           for k in ("present", "ignored", "boundary_valid", "area_valid", "visual_up", "is_step")}
     out.update({k: np.zeros(n) for k in ("event_frac", "point_y", "area_frac", "log_area")})
-    out.update({k: np.zeros((n, 3), dtype=bool) for k in ("known", *FLAGS)})
+    out.update({k: np.zeros((n, 3), dtype=bool) for k in ("known", *FLAGS, "hidden", "occluded")})
+    out["visibility_known"] = np.zeros(n, dtype=bool)
     return dict(out, drawn=np.ones(n, dtype=bool), boundaries=np.zeros((n, 2, 2)), curve=np.zeros(n, dtype=np.int64))
 
 
@@ -224,8 +247,13 @@ def make_plot(record, rows, *, allow_missing_area=False):
             targets["log_area"][i] = math.log10(area)
 
         names = ("tg" if step else "peak", "start", "end")
+        labelled = any("hidden" in p or "occluded" in p for p in ref["points"].values() if p)
+        targets["visibility_known"][i] = labelled
         for j, name in enumerate(names):
             xy, flags = _point(row, ref["points"], name, width, height)
+            hidden, occluded = _visibility(row, ref["points"][name], name, labelled, record["image"].get("uniform"))
+            targets["hidden"][i, j] = hidden
+            targets["occluded"][i, j] = occluded
             if j == 0:
                 targets["event_frac"][i], targets["point_y"][i] = xy
             else:
@@ -233,11 +261,18 @@ def make_plot(record, rows, *, allow_missing_area=False):
             for k, flag in zip(("known", *FLAGS), flags):
                 targets[k][i, j] = bool(flag)
         available = targets["known"][i] & targets["inside_image"][i]
-        targets["present"][i] = available[0]
-        targets["boundary_valid"][i] = available[1:].all()
+        targets["ignored"][i] = available[0] and targets["hidden"][i, 0]
+        visible = available & ~targets["hidden"][i]
+        targets["present"][i] = visible[0]
+        targets["boundary_valid"][i] = visible[1:].all() and not targets["hidden"][i, 0]
+        # A full-peak integral is only supervised when its entire reference triplet is available.
+        if labelled and not visible.all():
+            targets["area_valid"][i] = 0
         truth.append(dict(ids, axis=line["axis"], event=event["type"], type_id=TYPES.index(event["type"]),
                           start_C=_number(row["start_C"]), end_C=_number(row["end_C"]),
                           **event["truth"], **areas))
+    if targets["visibility_known"].any() and not targets["visibility_known"].all():
+        raise ValueError(f"{record['path']}: partially labelled visibility")
     return Plot(record["seed"], record["path"], width, height, targets, tuple(oracles), tuple(truth),
                 record["image"].get("sha256"))
 

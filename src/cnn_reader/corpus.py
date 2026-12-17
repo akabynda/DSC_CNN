@@ -11,7 +11,7 @@ from .common import MAP_H, MAP_W
 from .geometry import iter_plots
 
 IMAGE_SHAPE = (4 * MAP_H, 4 * MAP_W, 3)
-LOSS_KEYS = ("present", "event_frac", "point_y", "boundaries", "boundary_valid",
+LOSS_KEYS = ("present", "ignored", "event_frac", "point_y", "boundaries", "boundary_valid",
              "log_area", "area_valid", "is_step", "visual_up", "curve")
 
 
@@ -52,7 +52,14 @@ class GeometrySet:
                         or seeds != sorted(set(seeds)) or seeds[0] < meta["first_seed"] or seeds[-1] != expected - 1
                         or offsets[0] != 0 or offsets[-1] != meta["events"] or offsets != sorted(offsets)):
                     raise ValueError(f"Inconsistent targets in {path}")
-                t = {k: data[k].astype(np.int64 if k == "curve" else np.float32, copy=False) for k in LOSS_KEYS}
+                if "relabel" in desc and ("visibility_known" not in data or not data["visibility_known"].all()):
+                    raise ValueError(f"Missing visibility flags in {path}")
+                t = {k: data[k].astype(np.int64 if k == "curve" else np.float32, copy=False)
+                     for k in LOSS_KEYS if k != "ignored" or k in data}
+                if "ignored" not in t:
+                    if "hidden" in data or "relabel" in desc:
+                        raise ValueError(f"Missing ignore mask in {path}")
+                    t["ignored"] = np.zeros_like(t["present"])
                 if any(len(v) != offsets[-1] for v in t.values()):
                     raise ValueError(f"Inconsistent event counts in {path}")
                 areas.append(data["area_frac"][(t["present"] * t["area_valid"]) > 0])
