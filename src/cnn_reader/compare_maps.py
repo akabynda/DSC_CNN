@@ -8,8 +8,7 @@ from .common import DATA, ROOT
 from .corpus import GeometrySet
 from .geometry_metrics import evaluate
 from .geometry_train import write_json
-from .report import (RATES, analyze_test, check_metrics, from_prediction, history, intervals, pooled,
-                     update_count, write_page)
+from .report import analyze_test, check_metrics, from_prediction, history, intervals, pooled, update_count
 
 SETTINGS = ("model", "epochs", "train", "val", "batch", "lr", "seed", "optimizer", "weight_decay",
             "clip", "scheduler", "steps", "pct_start", "amp_initial_scale")
@@ -47,16 +46,18 @@ def paired(previous, current):
     before = [previous[seed] for seed in current]
     after = list(current.values())
     for a, b in zip(before, after, strict=True):
-        if any(a[k] != b[k] for k in ("present", "boundaries", "areas", "ignored_anchors")):
+        if (any(a[k] != b[k] for k in ("present", "boundaries", "areas", "ignored_anchors"))
+                or a.get("single_boundaries") != b.get("single_boundaries")):
             raise ValueError("Different visibility masks")
     a, b = pooled(before), pooled(after)
-    delta = {k: b[k] - a[k] if a[k] is not None and b[k] is not None else None for k in RATES}
-    return dict(delta=delta, intervals=intervals(after, baseline=before))
+    ci = intervals(after, baseline=before)
+    delta = {k: b[k] - a[k] if a[k] is not None and b[k] is not None else None for k in ci}
+    return dict(delta=delta, intervals=ci)
 
 
 def compare(data, baseline, standard, dense, out):
     audit = json.loads((out / "dataset.json").read_bytes())
-    summaries, displays, deltas = [], [], []
+    summaries, deltas = [], []
     with closing(GeometrySet(data / "test")) as test:
         if test.fingerprint != audit["splits"]["test"]["fingerprint"]:
             raise ValueError("Different test split in audit")
@@ -74,7 +75,7 @@ def compare(data, baseline, standard, dense, out):
                     or best["threshold"] != result["threshold"]):
                 raise ValueError("Inconsistent validation selection")
             rows = {}
-            analysis, views = analyze_test(test, run, out, config, result, per_plot=rows, strict=True)
+            analysis = analyze_test(test, run, config, result, per_plot=rows, strict=True)
             if len(rows) != len(test):
                 raise ValueError("Duplicate or missing test seeds")
             if i:
@@ -82,10 +83,9 @@ def compare(data, baseline, standard, dense, out):
             previous = rows
             summary = dict(config=config, log=log, result=result, updates=update_count(run, config), **analysis)
             summaries.append(summary)
-            displays.append(dict(**summary, views=views))
-            print(config["name"], {k: result["geometry"][k] for k in RATES}, flush=True)
+            print(config["name"], {k: result["geometry"][k] for k in analysis["intervals"]}, flush=True)
     write_json(out / "report.json", dict(audit=audit["splits"], models=summaries, deltas=deltas))
-    write_page(out, dict(audit=audit["splits"], models=displays, deltas=deltas))
+    print(out / "report.json")
 
 
 if __name__ == "__main__":

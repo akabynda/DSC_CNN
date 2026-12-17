@@ -12,9 +12,6 @@ dependencies = ["numpy", "pandas", "Pillow", "scipy", "torch", "PyYAML", "matplo
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.setuptools.package-data]
-cnn_reader = ["templates/*.html"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

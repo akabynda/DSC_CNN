@@ -2,19 +2,16 @@
 import argparse
 import csv
 import json
-import os
 from collections import Counter
 from contextlib import closing
-from pathlib import Path
 
 import numpy as np
 import torch
 
-from .common import DATA, ROOT, boundary_error
+from .common import DATA, ROOT
 from .corpus import GeometrySet
 from .geometry_metrics import CELL_LIMIT, evaluate
-from .geometry_reader import calibrate, ignored_predictions
-from .geometry_train import atomic, write_json
+from .geometry_train import write_json
 from .models import TAG_SIZE
 
 RATES = {
@@ -28,14 +25,28 @@ RATES = {
 }
 
 
+def _rates(rows):
+    n = sum("single_boundaries" in row for row in rows)
+    if not n:
+        return RATES
+    if n != len(rows):
+        raise ValueError("Mixed boundary metric schemas")
+    return dict(RATES, single_boundary_pass=("single_boundary_correct", "single_boundaries"))
+
+
 def pooled(rows):
     """Pool event counts, keeping empty images in plot counts and false detections."""
+    rows = list(rows)
+    rates = _rates(rows)
+    keys = ("plots", "present", "matched", "predicted", "areas", "boundaries", "boundary_correct",
+            "dH_correct", "center_correct", "type_correct")
+    if "single_boundary_pass" in rates:
+        keys += ("single_boundaries", "single_boundary_correct", "single_boundary_measured")
     counts = Counter()
     for row in rows:
-        counts.update({k: row[k] for k in ("plots", "present", "matched", "predicted", "areas", "boundaries",
-                                          "boundary_correct", "dH_correct", "center_correct", "type_correct")})
+        counts.update({k: row[k] for k in keys})
     out = dict(counts)
-    for key, (numerator, *denoms) in RATES.items():
+    for key, (numerator, *denoms) in rates.items():
         total = sum(counts[d] for d in denoms)
         out[key] = len(denoms) * counts[numerator] / total if total else (0.0 if key == "f1" else None)
     return out
@@ -45,7 +56,8 @@ def intervals(rows, *, resamples=2000, seed=0, baseline=None):
     """Percentile intervals. Each resampled seed carries its entire plot and all its events."""
     rng = np.random.default_rng(seed)
     sample = rng.integers(len(rows), size=(resamples, len(rows)), dtype=np.int32)
-    keys = {k for cols in RATES.values() for k in cols}
+    rates = _rates(rows)
+    keys = {k for cols in rates.values() for k in cols}
 
     def totals(items):
         return {k: np.array([row[k] for row in items])[sample].sum(axis=1) for k in keys}
@@ -62,9 +74,11 @@ def intervals(rows, *, resamples=2000, seed=0, baseline=None):
     if baseline is not None:
         if len(baseline) != len(rows):
             raise ValueError("Paired intervals require equal plot counts")
+        if _rates(baseline) != rates:
+            raise ValueError("Paired intervals require the same boundary metric schema")
         previous = totals(baseline)
     result = {}
-    for key, (numerator, *denoms) in RATES.items():
+    for key, (numerator, *denoms) in rates.items():
         values = rate(sums, numerator, denoms)
         if baseline is not None:
             values -= rate(previous, numerator, denoms)
@@ -85,59 +99,6 @@ def from_prediction(row, plot, threshold):
     return fields
 
 
-def points(t, i, valid=True):
-    """Overlay positions in full image fractions, origin at the top left."""
-    xy = [[t["event_frac"][i], 1 - t["point_y"][i]]]
-    if valid:
-        xy.extend([[x, 1 - y] for x, y in t["boundaries"][i]])
-    return np.round(np.array(xy, dtype=float), 6).tolist()
-
-
-def overlay(plot, pred):
-    t = plot.targets
-    anchors = np.flatnonzero(t["present"])
-    ground = {i: points(t, i, t["boundary_valid"][i]) for i in anchors}
-    matched, extra, details, skipped, hidden = [], [], [], [], []
-    if "hidden" in t:
-        for i, index in np.argwhere(t["hidden"] & t["inside_image"] & t["known"]):
-            p = points(t, i)[index]
-            hidden.append([*p, int(index != 0), bool(t["occluded"][i, index])])
-    totals = [int(((t["is_step"][anchors] == step) & (t["boundary_valid"][anchors] > 0)).sum())
-              for step in (0, 1)]
-    answers = calibrate([plot], pred)
-    ignore = ignored_predictions(plot, pred, answers)
-    for j, reading in enumerate(answers):
-        detection = points(pred, j)
-        if ignore[j]:
-            skipped.append(detection[0])
-        elif reading is None:
-            extra.append(detection)
-        else:
-            i = reading["event_row"]
-            matched.append([ground.pop(i), detection])
-            # Use unrounded coordinates. View coordinates are for display only.
-            error = (float(boundary_error(t["boundaries"][i], pred["boundaries"][j]))
-                     if t["boundary_valid"][i] else None)
-            details.append([int(t["is_step"][i]), error])
-    return dict(matched=matched, missed=list(ground.values()), extra=extra, details=details, pair_totals=totals,
-                hidden=hidden, skipped=skipped)
-
-
-def pair_diagnostics(views, scores):
-    """Partition evaluable pairs by reference type and the first unsuccessful step."""
-    groups = {}
-    for step, name in enumerate(("peak", "tg")):
-        total = sum(v["pair_totals"][step] for v in views)
-        errors = [e for v in views for kind, e in v["details"] if kind == step and e is not None]
-        correct = sum(int(e <= CELL_LIMIT) for e in errors)
-        groups[name] = dict(total=total, missed=total - len(errors), outside=len(errors) - correct, correct=correct)
-    if (sum(v["total"] for v in groups.values()) != scores["boundaries"]
-            or sum(v["correct"] for v in groups.values()) != scores["boundary_correct"]
-            or sum(v["correct"] + v["outside"] for v in groups.values()) != scores["boundary_measured"]):
-        raise ValueError("Inconsistent boundary diagnostics")
-    return groups
-
-
 def update_count(run, config):
     """The mixed-precision scaler can skip a gradient update. Report actual optimizer steps."""
     if not (run / "last.pt").is_file():
@@ -156,24 +117,24 @@ def strata(keys, events, panels, warned):
     return ("0–7" if n < 8 else "8–15" if n < 16 else "16–24",
             "0" if not events else "1–8" if events <= 8 else "9–24" if events <= 24 else
             "25–48" if events <= 48 else "49+",
-            "Несколько панелей" if panels > 1 else "Одна панель",
-            "Без чисел по Y" if "y-numbers" in keys else "Без мутации y-numbers",
-            "Есть предупреждения" if warned else "Без предупреждений")
+            "Multiple panels" if panels > 1 else "Single panel",
+            "Y labels hidden" if "y-numbers" in keys else "No y-numbers mutation",
+            "Layout warnings" if warned else "No layout warnings")
 
 
 def check_metrics(measured, saved):
     for key, value in measured.items():
         if key in ("ignored_anchors", "ignored_predictions") and key not in saved and value == 0:
             continue
-        if value != saved[key]:
+        if key not in saved or value != saved[key]:
             raise ValueError(f"Metric differs after reading saved predictions: {key}")
 
 
-def analyze_test(test, run, out, config, result, *, per_plot=None, strict=False):
+def analyze_test(test, run, config, result, *, per_plot=None, strict=False):
     if test.fingerprint != result["test_fingerprint"]:
         raise ValueError("Wrong test split")
     threshold = result["threshold"]
-    rows, views, groups, predictions = [], [], {}, []
+    rows, groups, predictions = [], {}, []
     all_plots = test.plots()
     with (run / "predictions.jsonl").open(encoding="utf-8") as file:
         records = iter(map(json.loads, file))
@@ -188,35 +149,45 @@ def analyze_test(test, run, out, config, result, *, per_plot=None, strict=False)
                     rows.append(score)
                     if per_plot is not None:
                         per_plot[plot.seed] = score
-                    n, panels = len(rec["selected_extra"]), 1 + len(rec.get("panels", ()))
+                    panels = 1 + len(rec.get("panels", ()))
                     warned = bool(rec.get("layout_warnings"))
                     for group in strata(rec["selected_extra"], score["present"], panels, warned):
                         groups.setdefault(group, []).append(score)
-                    relpath = Path(os.path.relpath(part / plot.path, out)).as_posix()
-                    views.append(dict(seed=plot.seed, path=relpath, n=n, panels=panels,
-                                      keys=rec["selected_extra"], warned=warned,
-                                      **overlay(plot, pred)))
         if next(plots, None) is not None or next(records, None) is not None:
             raise ValueError("Unexpected plots or predictions")
-    measured = evaluate(all_plots, predictions, threshold, config["area_baseline"])
+    diagnostics = {}
+    measured = evaluate(all_plots, predictions, threshold, config["area_baseline"], boundary_groups=diagnostics)
     check_metrics(measured, result["geometry"])
+    for key, total in (("boundary", "boundaries"), ("single_boundary", "single_boundaries")):
+        if total not in measured:
+            continue
+        by_type = diagnostics[key + "_groups"].values()
+        if (sum(g["total"] for g in by_type) != measured[total]
+                or sum(g["correct"] for g in by_type) != measured[key + "_correct"]
+                or sum(g["correct"] + g["outside"] for g in by_type) != measured[key + "_measured"]):
+            raise ValueError("Inconsistent boundary diagnostics")
+    if (sum(len(p["score"]) for p in predictions) != measured["predicted"] + measured["ignored_predictions"]
+            or any(sum(row[k] for row in rows) != measured[k] for k in ("ignored_anchors", "ignored_predictions"))):
+        raise ValueError("Inconsistent exclusion counts")
     analysis = dict(groups={k: pooled(v) for k, v in groups.items()}, intervals=intervals(rows),
-                    boundary_groups=pair_diagnostics(views, measured), cell_limit=float(CELL_LIMIT))
+                    cell_limit=float(CELL_LIMIT), **diagnostics)
     if strict or config.get("map_scale", 1) == 2:
         native = evaluate(all_plots, predictions, threshold, config["area_baseline"], map_scale=2)
         if config.get("map_scale", 1) == 2 and native != result["native_geometry"]:
             raise ValueError("Inconsistent native grid metrics")
         analysis["strict_geometry"] = native
-    if (sum(len(v["extra"]) + len(v["matched"]) for v in views) != measured["predicted"]
-            or sum(len(v["skipped"]) for v in views) != measured["ignored_predictions"]):
-        raise ValueError("Inconsistent display masks")
-    return analysis, views
+    return analysis
 
 
 def history(run):
     with (run / "log.csv").open(newline="", encoding="utf-8") as f:
-        return [{key: float(r[key]) for key in ("epoch", "seconds", "loss", "val_loss", "f1", "boundary_pass",
-                                                "dH_pass", "threshold")} for r in csv.DictReader(f)]
+        rows = csv.DictReader(f)
+        keys = ("epoch", "seconds", "loss", "val_loss", "f1", "boundary_pass", "dH_pass", "threshold")
+        if "single_boundary_pass" in (rows.fieldnames or ()):
+            keys += ("single_boundary_pass",)
+        # A validation set with no eligible events has undefined rates, stored as empty CSV cells.
+        return [{k: None if k.endswith("_pass") and row[k] == "" else float(row[k]) for k in keys}
+                for row in rows]
 
 
 def build(run, out):
@@ -229,19 +200,11 @@ def build(run, out):
         if audit["splits"][name]["fingerprint"] != expected:
             raise ValueError(f"Wrong audit for {name}")
     with closing(GeometrySet(DATA / config["data"] / "test")) as test:
-        analysis, views = analyze_test(test, run, out, config, result)
+        analysis = analyze_test(test, run, config, result)
     summary = dict(config=config, audit=audit["splits"], log=log, result=result,
                    updates=update_count(run, config), **analysis)
     write_json(out / "report.json", summary)
-    write_page(out, dict(**summary, views=views))
-
-
-def write_page(out, contents):
-    template = (Path(__file__).parent / "templates/geometry_report.html").read_text(encoding="utf-8")
-    body = json.dumps(contents, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    with atomic(out / "index.html") as f:
-        f.write(template.replace("/*REPORT*/null", body.replace("<", "\\u003c")))
-    print(out / "index.html")
+    print(out / "report.json")
 
 
 if __name__ == "__main__":
