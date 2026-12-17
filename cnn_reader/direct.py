@@ -206,8 +206,13 @@ def median_prediction(train):
 def metrics(truth, predictions, threshold, baseline=None):
     """Event pass rates include misses. MAE and median APE are conditional on having a value."""
     hits, found, exact = [], 0, 0
+    reported = plots_reporting = 0
     for events, answers in zip(truth, predictions, strict=True):
         kept = answers[answers[:, SCORE] >= threshold]
+        # Also count numbers on false detections and on steps misread as peaks.
+        n_heat = int(np.isfinite(kept[:, HEAT]).sum())
+        reported += n_heat
+        plots_reporting += int(n_heat > 0)
         i, j = match_centers(events, kept)
         hits.append((events[i], kept[j]))
         found += len(kept)
@@ -235,6 +240,8 @@ def metrics(truth, predictions, threshold, baseline=None):
     available_peak = typed_peak & available
     hidden_peak = typed_peak & hidden
     return dict(plots=len(truth), events=n, peaks=peaks, predicted=found, matched=len(t),
+                dH_reported=reported, plots_with_dH=plots_reporting,
+                dH_outside_matched_peaks=reported - int((peak & answered).sum()),
                 f1=2 * len(t) / max(1, n + found), count=exact / len(truth),
                 type_correct=int(right_type.sum()), center_pass=int((center <= 2).sum()),
                 visible=int(np.isfinite(all_events[:, HEAT]).sum()),
