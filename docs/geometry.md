@@ -99,7 +99,9 @@ A focal loss supervises this map. Other losses read the target anchor cells.
   masks differ between batches, so batch size and order matter.
 - `config.json` records versions, hyperparameters and input fingerprints.
   `last.pt` saves the optimizer, scheduler, scaler, random states, history and
-  best weights. CUDA execution can differ between runs even with the same seed.
+  best weights. The learning rate schedule advances only on optimizer updates.
+  With the checkpoint present, the report checks the actual update count against
+  all saved AdamW steps. CUDA execution can differ between runs even with the same seed.
 
 ## Evaluation
 
@@ -118,6 +120,13 @@ allows 2 K absolute error. Enthalpy accuracy allows 10% relative error and uses
 the training median positive area fraction as a baseline on the same detections.
 A peak classified as a step has no predicted enthalpy. Mean absolute temperature
 error and median absolute percentage enthalpy error use matched numerical answers.
+
+The report groups eligible pairs by the reference shape (peak or glass transition).
+Each pair is counted once as a missed center, a matched center with at least one
+boundary outside tolerance, or a successful pair. The conditional success rate
+excludes missed centers. Select a match under the image to inspect the maximum
+coordinate error in cells for the better assignment. The score uses full
+coordinates before rounding for display.
 
 Average-linkage clustering of eight-value tags with squared distance cutoff 1
 groups detections. Curve counts refer to curves with in-frame anchors. Exact
