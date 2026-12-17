@@ -15,14 +15,44 @@ from .geometry_reader import audit
 from .synthesis import FIXED, save_json, selection
 
 
-def density(x, y):
+def density(x, y, scale=1):
     """Count excess anchors and unique occupied cells touching another occupied cell."""
-    col = np.clip((x.astype(np.float32) * MAP_W).astype(int), 0, MAP_W - 1)
-    row = np.clip(((1 - y.astype(np.float32)) * MAP_H).astype(int), 0, MAP_H - 1)
+    w, h = MAP_W * scale, MAP_H * scale
+    col = np.clip((x.astype(np.float32) * w).astype(int), 0, w - 1)
+    row = np.clip(((1 - y.astype(np.float32)) * h).astype(int), 0, h - 1)
     cells = set(zip(col.tolist(), row.tolist()))
     crowded = sum(any((c + dx, r + dy) in cells for dx in (-1, 0, 1) for dy in (-1, 0, 1)
                       if dx or dy) for c, r in cells)
     return len(x) - len(cells), crowded
+
+
+def visibility_stats(t, counts):
+    """Audit the original and masked populations separately, including hidden in-frame coordinates."""
+    in_frame = t["known"] & t["inside_image"]
+    counts["original_anchors"] += int(in_frame[:, 0].sum())
+    counts["original_pairs"] += int(in_frame.all(axis=1).sum())
+    if "visibility_known" not in t or not t["visibility_known"].any():
+        return
+    if not t["visibility_known"].all():
+        raise ValueError("Mixed visibility formats in a shard")
+    hidden = t["hidden"]
+    visible = in_frame & ~hidden
+    active = visible[:, 0]
+    paired = visible.all(axis=1)
+    masked = in_frame[:, 0] & hidden[:, 0]
+    valid_area = paired & (t["area_frac"] > 0) & (t["is_step"] == 0)
+    if (not np.array_equal(t["present"], active) or not np.array_equal(t["ignored"], masked)
+            or not np.array_equal(t["boundary_valid"], paired) or not np.array_equal(t["area_valid"], valid_area)
+            or np.any(t["occluded"] & ~hidden)):
+        raise ValueError("Cached supervision disagrees with visibility flags")
+    counts["visibility_labels"] += len(active)
+    counts["ignored_anchors"] += int(masked.sum())
+    counts["occluded_anchors"] += int((in_frame[:, 0] & t["occluded"][:, 0]).sum())
+    counts["visible_under_cover"] += int((active & t["covered"][:, 0]).sum())
+    counts["hidden_endpoints"] += int((in_frame[:, 1:] & hidden[:, 1:]).sum())
+    counts["occluded_endpoints"] += int((in_frame[:, 1:] & t["occluded"][:, 1:]).sum())
+    counts["lost_anchor_pairs"] += int((in_frame.all(axis=1) & ~active).sum())
+    counts["lost_endpoint_pairs"] += int((in_frame.all(axis=1) & active & ~paired).sum())
 
 
 def record_stats(record, counts, hist, plan):
@@ -34,6 +64,7 @@ def record_stats(record, counts, hist, plan):
     counts["multi_panel"] += int(bool(record.get("panels")))
     counts["warned"] += int(bool(record.get("layout_warnings")))
     counts["no_y_numbers"] += int("y-numbers" in keys)
+    counts["uniform"] += int(record["image"].get("uniform", False))
     for panel in [record, *record.get("panels", [])]:
         counts["panels"] += 1
         lo, hi = plan["curves"]
@@ -109,6 +140,7 @@ def check_split(folder, plan, seen):
                 hist["attempted_mutators"].update(keys)
                 hist["attempted_extras"][len(keys)] += 1
             with np.load(part / "targets.npz", allow_pickle=False) as t:
+                visibility_stats(t, counts)
                 x, y = t["event_frac"], t["point_y"]
                 present = t["present"] > 0
                 counts["usable_areas"] += int((present & (t["area_valid"] > 0)).sum())
@@ -119,6 +151,9 @@ def check_split(folder, plan, seen):
                     extra, near = density(x[start:end][on], y[start:end][on])
                     counts["cell_collisions"] += extra
                     counts["neighbor_cells"] += near
+                    extra, near = density(x[start:end][on], y[start:end][on], 2)
+                    counts["dense_collisions"] += extra
+                    counts["dense_neighbor_cells"] += near
         return dict(**counts, histograms=hist, fingerprint=split.fingerprint,
                     max_temperature_error_K=temp_error if counts["events"] else None,
                     max_enthalpy_error_J_g=heat_error if counts["areas"] else None)
