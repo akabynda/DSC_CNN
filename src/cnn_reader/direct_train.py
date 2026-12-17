@@ -12,10 +12,10 @@ from dataclasses import asdict
 import numpy as np
 import torch
 
-from common import DATA, MAP_H, MAP_W, ROOT
-from direct import (HEAT, KIND, SCORE, DirectNet, Scale, direct_loss, median_prediction, metrics, pixels, predict,
+from .common import DATA, MAP_H, MAP_W, ROOT
+from .direct import (HEAT, KIND, SCORE, DirectNet, Scale, direct_loss, median_prediction, metrics, pixels, predict,
                     read_plots, reading, targets)
-from train_events import save_atomic
+from .train_events import save_atomic
 
 
 def split_plots(plots, train, val, test):

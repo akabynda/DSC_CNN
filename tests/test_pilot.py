@@ -1,7 +1,7 @@
 """Point annotations on transformed panels, without reading a generated split."""
 import pytest
 
-from pilot import map_cell, point, project
+from cnn_reader.pilot import map_cell, point, project
 
 
 def rotated_panel():

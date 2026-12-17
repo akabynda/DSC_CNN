@@ -8,7 +8,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from geometry import AREA_FIELDS, iter_plots, make_plot, pad_targets
+from cnn_reader.geometry import AREA_FIELDS, iter_plots, make_plot, pad_targets
 
 
 def example(seed=7, step=False, panel=0, axis="main"):

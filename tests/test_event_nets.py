@@ -6,10 +6,10 @@ import pandas as pd
 import pytest
 import torch
 
-import common
-import models
-import train_events
-from models import TAG_SIZE
+from cnn_reader import common
+from cnn_reader import models
+from cnn_reader import train_events
+from cnn_reader.models import TAG_SIZE
 
 
 @pytest.fixture

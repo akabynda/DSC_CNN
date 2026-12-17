@@ -5,8 +5,8 @@ from pathlib import Path
 
 import torch
 
-from common import MAP_H, MAP_W, load_rgb
-from direct import DirectNet, Scale, predict, reading
+from .common import MAP_H, MAP_W, load_rgb
+from .direct import DirectNet, Scale, predict, reading
 
 
 def read_images(checkpoint, paths, device="cpu"):

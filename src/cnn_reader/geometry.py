@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from common import TYPES
+from .common import TYPES
 
 AREA_FIELDS = ("area_px2", "area_frac", "area_axes_frac")
 CORNERS = ("tl", "tr", "br", "bl")

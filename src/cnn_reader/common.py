@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data"
 TYPES = ("melting", "crystallization", "glass_transition")
 RATE = 1 / 6  # K/s, 10 K/min: heating rate of the base protocol

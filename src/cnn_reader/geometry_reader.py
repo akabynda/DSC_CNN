@@ -7,9 +7,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from common import MAP_H, MAP_W, load_rgb
-from geometry import iter_plots, pad_targets
-from models import LOG_AREA_CENTER, match_centers
+from .common import MAP_H, MAP_W, load_rgb
+from .geometry import iter_plots, pad_targets
+from .models import LOG_AREA_CENTER, match_centers
 
 
 def batches(folder, batch_size, *, allow_missing_area=False):

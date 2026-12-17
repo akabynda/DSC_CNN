@@ -6,6 +6,11 @@ __pycache__/
 .pytest_cache/
 
 # Local datasets and training outputs
-cnn_reader/data/
-cnn_reader/runs/
-cnn_reader/*.log
+/data/
+/runs/
+/reports/*
+!/reports/.gitkeep
+*.log
+*.egg-info/
+/build/
+/dist/

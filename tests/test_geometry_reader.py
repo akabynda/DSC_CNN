@@ -4,11 +4,11 @@ import pytest
 import torch
 from PIL import Image
 
-import models
-from geometry import make_plot, pad_targets
-from geometry_reader import audit, batches, calibrate
-from test_event_nets import ideal_map
-from test_geometry import example, write_split
+from cnn_reader import models
+from cnn_reader.geometry import make_plot, pad_targets
+from cnn_reader.geometry_reader import audit, batches, calibrate
+from .test_event_nets import ideal_map
+from .test_geometry import example, write_split
 
 
 def test_geometry_batch_trains_without_ticks_and_masks_missing_targets(tmp_path):

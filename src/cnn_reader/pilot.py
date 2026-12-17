@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from common import MAP_H, MAP_W
+from .common import MAP_H, MAP_W
 
 HERE = Path(__file__).resolve().parent
 
@@ -193,7 +193,7 @@ def build(folder, expected):
     if len(items) != expected or len(set(seeds)) != len(seeds) or files != {i["path"] for i in items}:
         raise ValueError(f"Expected {expected} unique images, found {len(items)} records and {len(files)} files")
     report = summarize(items, failed)
-    template = (HERE / "review.html").read_text(encoding="utf-8")
+    template = (HERE / "templates" / "review.html").read_text(encoding="utf-8")
     data = json.dumps(items, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     with (folder / "points.csv.tmp").open("w", encoding="utf-8", newline="") as stream:
         writer = None

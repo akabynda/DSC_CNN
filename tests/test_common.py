@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 from PIL import Image
 
-import common
+from cnn_reader import common
 
 
 def test_type_from_logic_truth_table():
@@ -16,7 +16,7 @@ def test_type_from_logic_truth_table():
 
 
 def test_load_rgb_preserves_the_channels_of_a_benchmark_plot():
-    path = common.ROOT.parent / "dsc-read-bench/data/dev/dev_01.png"
+    path = common.ROOT / "dsc-read-bench/data/dev/dev_01.png"
     with Image.open(path) as image:
         rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
     ink = common.load_rgb(path, *rgb.shape[:2])

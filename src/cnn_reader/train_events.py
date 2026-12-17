@@ -1,7 +1,7 @@
 """Train and evaluate PointNet on DSC event maps.
 
-Usage: python -X utf8 train_events.py train map --name NAME [--n-train N]
-       python -X utf8 train_events.py evaluate NAME [--on selection|holdout]
+Usage: python -X utf8 -m cnn_reader.train_events train map --name NAME [--n-train N]
+       python -X utf8 -m cnn_reader.train_events evaluate NAME [--on selection|holdout]
 Writes runs/<name>/{config.json, log.csv, best.pt, selection.csv or holdout.csv}.
 """
 import argparse
@@ -16,8 +16,8 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from common import MAP_H, MAP_W, ORACLE_COLUMNS, ROOT, boundary_pass, in_image, load_labels, load_rgb, metrics
-from models import (PointNet, align_answers, decode_points, event_targets, find_points, group_by_tags,
+from .common import MAP_H, MAP_W, ORACLE_COLUMNS, ROOT, boundary_pass, in_image, load_labels, load_rgb, metrics
+from .models import (PointNet, align_answers, decode_points, event_targets, find_points, group_by_tags,
                     point_loss, to_numpy_readings)
 
 N_SELECT = 2000  # first plots of events_val for epoch and threshold selection

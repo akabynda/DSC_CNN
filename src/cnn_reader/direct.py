@@ -8,8 +8,8 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from common import MAP_H, MAP_W, TYPES, rgb_pixels
-from models import MIN_SCORE, X_SCALE, Y_SCALE, PointNet, focal_loss, huber, match_centers, point_cells, point_heat
+from .common import MAP_H, MAP_W, TYPES, rgb_pixels
+from .models import MIN_SCORE, X_SCALE, Y_SCALE, PointNet, focal_loss, huber, match_centers, point_cells, point_heat
 
 # Only a prediction has an event score and enthalpy observability probability.
 X, Y, KIND, CENTER, A, B, HEAT, SCORE, HEAT_PROB = range(9)

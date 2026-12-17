@@ -8,9 +8,9 @@ import pytest
 import torch
 from PIL import Image
 
-import direct as d
-import direct_predict
-from direct_train import paired_split, split_plots
+from cnn_reader import direct as d
+from cnn_reader import direct_predict
+from cnn_reader.direct_train import paired_split, split_plots
 
 
 def examples():

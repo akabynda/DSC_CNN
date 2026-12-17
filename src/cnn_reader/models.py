@@ -8,7 +8,7 @@ from scipy.spatial.distance import pdist
 from torch import nn
 from torch.nn import functional as F
 
-from common import BOUNDARY_COLUMNS, MAP_H, MAP_W, boundaries, boundary_error, values
+from .common import BOUNDARY_COLUMNS, MAP_H, MAP_W, boundaries, boundary_error, values
 
 LOG_AREA_CENTER = -1.0            # log10 of the area as a fraction of the whole image
 TAG_SIZE = 8                      # length of the tag that says which curve an event is on
