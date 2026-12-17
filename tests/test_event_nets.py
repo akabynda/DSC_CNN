@@ -138,6 +138,20 @@ def test_target_padding_follows_the_largest_plot(labels):
     assert np.bincount(map_readings(d)["plot"]).tolist() == [15, 1, 2]
 
 
+def test_heat_map_matches_dense_maximum_with_many_events_and_masked_slots():
+    rng = torch.Generator().manual_seed(7)
+    row = torch.randint(0, 17, (3, 513), generator=rng)
+    col = torch.randint(0, 36, row.shape, generator=rng)
+    present = torch.rand(row.shape, generator=rng).round()
+    present[0].zero_()
+    y = torch.arange(17).view(1, 1, 17, 1)
+    x = torch.arange(36).view(1, 1, 1, 36)
+    dist = (y - row[:, :, None, None]) ** 2 + (x - col[:, :, None, None]) ** 2
+    full = torch.exp(-dist / (2 * models.POINT_SIGMA ** 2))
+    expected = (full * present[:, :, None, None]).amax(dim=1)
+    assert torch.equal(models.point_heat(row, col, present, 17, 36), expected)
+
+
 def tags_of(curve):
     return 2 * np.eye(TAG_SIZE, dtype=np.float32)[curve]  # squared distance 8 between curves
 
