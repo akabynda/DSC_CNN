@@ -205,10 +205,16 @@ def read_cells(m, plot, row, col):
 
 def point_heat(row, col, present, h, w):
     """The target map of points (plots, h, w): 1 at the cell of a point, and falling off around it."""
-    y = torch.arange(h, device=row.device).view(1, 1, h, 1)
-    x = torch.arange(w, device=row.device).view(1, 1, 1, w)
-    g = torch.exp(-((y - row[:, :, None, None]) ** 2 + (x - col[:, :, None, None]) ** 2) / (2 * POINT_SIGMA ** 2))
-    return (g * present[:, :, None, None]).amax(dim=1)
+    # A multi-panel image can pad every plot to hundreds of events. Bound the
+    # intermediate [batch, events, h, w] without changing the per-cell maximum.
+    y = torch.arange(h, device=row.device, dtype=torch.float32).view(1, 1, h, 1)
+    x = torch.arange(w, device=row.device, dtype=torch.float32).view(1, 1, 1, w)
+    heat = present.new_zeros((len(row), h, w))
+    for r, c, mask in zip(row.split(128, 1), col.split(128, 1), present.split(128, 1), strict=True):
+        distance = (y - r[:, :, None, None]) ** 2 + (x - c[:, :, None, None]) ** 2
+        g = torch.exp(-distance / (2 * POINT_SIGMA ** 2))
+        heat = torch.maximum(heat, (g * mask[:, :, None, None]).amax(dim=1))
+    return heat
 
 
 def focal_loss(logit, target):
