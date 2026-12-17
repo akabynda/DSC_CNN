@@ -23,6 +23,7 @@ def test_paired_resampling_aligns_seeds_and_retains_dependence():
     before = {5: evaluate([a], [p], .5), 1: evaluate([b], [q], .5)}
     same = compare_maps.paired(before, {1: before[1], 5: before[5]})
     assert same["intervals"]["f1"] == [0, 0]
+    assert "single_boundary_pass" not in same["delta"]
     after = {1: before[1], 5: evaluate([a], [detections(a)], .5)}
     delta = compare_maps.paired(before, after)
     assert delta["delta"]["f1"] == pytest.approx(1/3)
@@ -30,6 +31,23 @@ def test_paired_resampling_aligns_seeds_and_retains_dependence():
     with pytest.raises(ValueError, match="seeds"):
         compare_maps.paired(before, {5: before[5]})
     after[5]["boundaries"] = 1
+    with pytest.raises(ValueError, match="visibility"):
+        compare_maps.paired(before, after)
+
+
+def test_paired_single_boundaries_share_plot_draws_and_require_equal_denominators():
+    a = chart(.3, .7)
+    a.targets["endpoint_valid"] = np.array([[True, False], [False, True]])
+    a.targets["boundary_valid"][:] = a.targets["area_valid"][:] = 0
+    p = detections(a)
+    p["event_frac"][0] += .2
+    before = {5: evaluate([a], [p], .5)}
+    after = {5: evaluate([a], [detections(a)], .5)}
+    result = compare_maps.paired(before, after)
+    assert result["delta"]["single_boundary_pass"] == .5
+    assert result["intervals"]["single_boundary_pass"] == [.5, .5]
+    assert result["intervals"]["boundary_pass"] is None
+    after[5]["single_boundaries"] = 1
     with pytest.raises(ValueError, match="visibility"):
         compare_maps.paired(before, after)
 
@@ -66,19 +84,20 @@ def test_compare_stored_runs_replays_old_metrics_and_enforces_provenance(replay_
     monkeypatch.setattr(compare_maps, "DATA", tmp_path)
     render = synthesis.render
 
-    def cover_first(job):
+    def cover_points(job):
         item = render(job)
-        if job[0] == 900:
+        if job[0] in (900, 901):
+            point = "peak" if job[0] == 900 else "end"
             rec = json.loads(item["record"])
-            rec["curves"][0]["events"][0]["reference"]["points"]["peak"].update(hidden=True, occluded=True)
+            rec["curves"][0]["events"][0]["reference"]["points"][point].update(hidden=True)
             row = next(csv.DictReader(io.StringIO(item["csv"]), synthesis.COLUMNS))
-            row["peak_occluded"] = row["peak_hidden"] = True
+            row[point + "_hidden"] = True
             out = io.StringIO(newline="")
             csv.DictWriter(out, synthesis.COLUMNS).writerow(row)
             item.update(record=json.dumps(rec), csv=out.getvalue())
         return item
 
-    monkeypatch.setattr(synthesis, "render", cover_first)
+    monkeypatch.setattr(synthesis, "render", cover_points)
     relabel.relabel(source, target, 1)
     out = tmp_path / "report"
     out.mkdir()
@@ -94,6 +113,7 @@ def test_compare_stored_runs_replays_old_metrics_and_enforces_provenance(replay_
         save_run(run, target if i else source, audit, i)
     original = (runs[0] / "test.json").read_bytes()
     compare_maps.compare(target, *runs, out)
+    assert {f.name for f in out.iterdir()} == {"dataset.json", "report.json"}
     assert (runs[0] / "test.json").read_bytes() == original
     summary = json.loads((out / "report.json").read_bytes())
     assert all(m["result"]["geometry"]["ignored_predictions"] == 1 for m in summary["models"])
@@ -101,9 +121,13 @@ def test_compare_stored_runs_replays_old_metrics_and_enforces_provenance(replay_
     assert summary["models"][2]["result"]["geometry"]["f1"] == 1
     assert summary["models"][2]["strict_geometry"]["f1"] == 0
     assert summary["deltas"][1]["intervals"]["f1"] == [0, 0]
-    page = (out / "index.html").read_text(encoding="utf-8")
-    display = json.JSONDecoder().raw_decode(page.split("const run=", 1)[1])[0]
-    assert display["models"][0]["views"][0]["hidden"] == [[.35, .45, 0, True]]
+    for model in summary["models"]:
+        assert model["groups"]["Single panel"]["single_boundary_pass"] == 1
+        assert model["intervals"]["single_boundary_pass"] == [1, 1]
+        assert model["single_boundary_groups"]["peak"] == dict(total=1, missed=0, outside=0, correct=1)
+        assert model["boundary_groups"]["peak"]["total"] == 0
+    assert summary["models"][2]["strict_geometry"]["single_boundary_pass"] == 0
+    assert summary["deltas"][1]["intervals"]["single_boundary_pass"] == [0, 0]
     config = json.loads((runs[2] / "config.json").read_bytes())
     write_json(runs[2] / "config.json", dict(config, seed=82))
     with pytest.raises(ValueError, match="settings"):

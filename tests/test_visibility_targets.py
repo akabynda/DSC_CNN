@@ -6,7 +6,7 @@ import pytest
 
 from cnn_reader.dataset_audit import visibility_stats
 from cnn_reader.geometry import make_plot
-from cnn_reader.report import overlay
+from cnn_reader.geometry_metrics import evaluate
 from .test_geometry import example
 from .test_geometry_metrics import detections
 
@@ -44,13 +44,12 @@ def test_hidden_coordinates_and_ignored_predictions(step, center, reason):
     assert counts["lost_endpoint_pairs"] == (reason in ("start", "end"))
     assert counts["occluded_anchors"] == (reason == "center")
     assert counts["occluded_endpoints"] == (reason in ("start", "end"))
-    view = overlay(plot, detections(plot))
-    assert len(view["hidden"]) == (3 if reason == "uniform" else int(reason != "visible"))
-    assert sum(p[3] for p in view["hidden"]) == (opaque is not None)
-    assert view["skipped"] == ([[.35, .45]] if skipped else [])
-    assert not view["extra"] and not view["missed"]
-    if not skipped:
-        assert len(view["matched"][0][0]) == (3 if reason == "visible" else 1)
+    assert t["hidden"].sum() == (3 if reason == "uniform" else int(reason != "visible"))
+    assert t["occluded"].sum() == (opaque is not None)
+    scores = evaluate([plot], [detections(plot)], .5)
+    assert scores["ignored_predictions"] == skipped
+    assert scores["predicted"] == scores["matched"] == scores["present"] == (not skipped)
+    assert scores["boundary_measured"] == (reason == "visible")
 
 
 def test_legacy_covered_is_not_an_opacity_test():

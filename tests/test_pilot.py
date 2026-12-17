@@ -1,6 +1,9 @@
 """Point annotations on transformed panels, without reading a generated split."""
+import json
+
 import pytest
 
+from cnn_reader import pilot
 from cnn_reader.pilot import map_cell, point, project
 
 
@@ -67,3 +70,15 @@ def test_map_cell_uses_top_left_origin_and_final_size():
     assert map_cell({"x": 3.9, "y": 3.9}, 640, 384) == (0, 0)
     assert map_cell({"x": 4.0, "y": 4.0}, 640, 384) == (1, 1)
     assert map_cell({"x": 799.9, "y": 399.9}, 800, 400) == (159, 95)
+
+
+def test_pilot_exports_only_point_table_and_counts(monkeypatch, tmp_path):
+    p = tmp_path / "empty.png"
+    p.touch()
+    item = dict(path=p.name, seed=7, points=[], panels=1, warnings=[], angle=0, keys=[],
+                multi_mass=False, mw_mass=False, collisions=0)
+    monkeypatch.setattr(pilot, "read_part", lambda folder: ([item], []))
+    pilot.build(tmp_path, 1)
+    assert {f.name for f in tmp_path.iterdir()} == {p.name, "points.csv", "inspection.json"}
+    counts = json.loads((tmp_path / "inspection.json").read_bytes())
+    assert counts["images"] == 1 and counts["events"] == 0

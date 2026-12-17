@@ -20,13 +20,16 @@ def _sample(job, *, visibility):
         return item
     rec = json.loads(item["record"])
     rec["config_sha256"] = "test-config"
+    if visibility:
+        rec["image"]["visibility"] = "opaque-blocks-v1"
+        rec["image"]["uniform"] = False
     if visibility and item["csv"]:
         row = next(csv.DictReader(io.StringIO(item["csv"]), gen.COLUMNS))
         pts = rec["curves"][0]["events"][0]["reference"]["points"]
         for key, point in pts.items():
             hidden = (item["seed"], key) in ((101, "peak"), (103, "end"))
-            point.update(occluded=hidden, hidden=hidden, in_break=None, in_recording=True)
-            row[key + "_occluded"] = row[key + "_hidden"] = hidden
+            point.update(hidden=hidden, in_break=None, in_recording=True)
+            row[key + "_hidden"] = hidden
         out = io.StringIO(newline="")
         csv.DictWriter(out, gen.COLUMNS).writerow(row)
         item["csv"] = out.getvalue()
@@ -85,6 +88,15 @@ def test_replay_preserves_successes_failures_images_and_source_on_resume(replay_
     with np.load(output / "train/0000002/targets.npz") as cached:
         assert cached["present"].tolist() == [1]
         assert cached["boundary_valid"].tolist() == [0]
+        assert cached["area_valid"].tolist() == [0]
+        assert cached["endpoint_valid"].tolist() == [[True, False]]
+        assert "occluded" not in cached and "covered" not in cached
+    with_split = GeometrySet(output / "train")
+    try:
+        _, batch = with_split.batch([0, 1, 2])
+        assert batch["endpoint_valid"].tolist() == [[[False, False]], [[False, False]], [[True, False]]]
+    finally:
+        with_split.close()
     desc = json.loads((output / "dataset.json").read_bytes())
     assert desc["relabel"]["dataset"] == gen.digest(source / "dataset.json")
     assert desc["relabel"]["splits"]["test"] == gen.digest(source / "test/manifest.json")
@@ -92,6 +104,7 @@ def test_replay_preserves_successes_failures_images_and_source_on_resume(replay_
     train = check_split(output / "train", desc["plan"], seen)
     test = check_split(output / "test", desc["plan"], seen)
     assert (train["events"], train["anchors"], train["pairs"], train["failed"]) == (2, 1, 0, 1)
+    assert train["single_boundaries"] == 1
     assert (test["events"], test["anchors"], test["pairs"], test.get("failed", 0)) == (2, 2, 2, 0)
     with pytest.raises(ValueError, match="configuration"):
         gen.prepare(output, fixtures.plan())
