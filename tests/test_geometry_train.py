@@ -17,9 +17,10 @@ from .test_geometry import example
 class TinyMap(torch.nn.Module):
     """One local maximum at x=0.35 and y=0.55 on a 4x4 map. Area worsens after each epoch."""
 
-    def __init__(self):
+    def __init__(self, *, map_scale=1):
         super().__init__()
-        self.conv = torch.nn.Conv2d(3, 10 + TAG_SIZE, 1, stride=4)
+        self.conv = torch.nn.Conv2d(3, 10 + TAG_SIZE, 1, stride=4 // map_scale)
+        self.dense = map_scale == 2
         self.register_buffer("steps", torch.tensor(0))
 
     def forward(self, inputs):
@@ -31,9 +32,15 @@ class TinyMap(torch.nn.Module):
             x = torch.nn.functional.dropout(x) * (random.random() + np.random.random())
         out = self.conv(x) * 0.001
         out[:, 0] -= 10
-        out[:, 0, 1, 1] += 13
-        out[:, 1] -= 0.10
-        out[:, 2] += 0.30
+        if self.dense:
+            # A 0.004 horizontal offset is inside the common gate but outside a 320-wide cell.
+            out[:, 0, 3, 2] += 13
+            out[:, 1] += 0.332
+            out[:, 2] += 0.10
+        else:
+            out[:, 0, 1, 1] += 13
+            out[:, 1] -= 0.10
+            out[:, 2] += 0.30
         out[:, 7] += self.steps * 0.1 - 1.17
         out[:, 8] -= 1
         return {"map": out}
@@ -151,6 +158,39 @@ def test_cpu_resume_recovers_entire_epoch_and_evaluates_best_once(trial, tmp_pat
     assert all(r["predictions"]["log_area"][0] == pytest.approx(-0.97, abs=0.005) for r in rows)
     with pytest.raises(FileExistsError, match="already evaluated"):
         trainer.train(args, device="cpu")
+
+
+def test_resume_before_visibility_adds_zero_exclusions_to_legacy_log(trial, tmp_path, monkeypatch):
+    args = trainer.parse_args(["--name", "legacy", "--epochs", "2", "--batch", "2"])
+    run = tmp_path / "runs" / args.name
+
+    def interrupt(*args):
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trainer, "publish", interrupt)
+        with pytest.raises(InterruptedError):
+            trainer.train(args, device="cpu")
+    state = torch.load(run / "last.pt", weights_only=True)
+    config = state["config"]
+    del config["map_scale"], config["command"][-2:]
+    del state["log"][0]["ignored_anchors"], state["log"][0]["ignored_predictions"]
+    trainer.write_json(run / "config.json", config)
+    torch.save(state, run / "last.pt")
+    args.resume = True
+    trainer.train(args, device="cpu")
+    with (run / "log.csv").open(newline="") as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == 2
+    assert all(r["ignored_anchors"] == r["ignored_predictions"] == "0" for r in rows)
+
+
+def test_dense_trial_uses_common_selection_then_both_test_gates(trial, tmp_path):
+    args = trainer.parse_args(["--name", "dense", "--epochs", "2", "--batch", "2", "--map-scale", "2"])
+    result = trainer.train(args, device="cpu")
+    assert result["geometry"]["f1"] == 1 and result["native_geometry"]["f1"] == 0
+    assert trial.count(("open", "test")) == 1
+    assert json.loads((tmp_path / "runs/dense/config.json").read_bytes())["map_scale"] == 2
 
 
 def test_empty_prediction_and_local_indices():
