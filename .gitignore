@@ -5,8 +5,7 @@ papers/
 __pycache__/
 .pytest_cache/
 
-# Generated, reproducible from the commands in README.md
+# Local datasets and training outputs
 cnn_reader/data/
 cnn_reader/runs/
 cnn_reader/*.log
-cnn_reader/crops_preview.png
