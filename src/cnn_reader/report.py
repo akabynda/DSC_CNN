@@ -1,0 +1,164 @@
+"""Reproduce the geometry experiment report from saved test predictions and a dataset audit."""
+import argparse
+import csv
+import json
+import os
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+
+from .common import DATA, ROOT
+from .corpus import GeometrySet
+from .geometry_metrics import evaluate
+from .geometry_reader import calibrate
+from .geometry_train import atomic, write_json
+from .models import TAG_SIZE
+
+RATES = {
+    "f1": ("matched", "present", "predicted"),
+    "precision": ("matched", "predicted"),
+    "recall": ("matched", "present"),
+    "boundary_pass": ("boundary_correct", "boundaries"),
+    "dH_pass": ("dH_correct", "areas"),
+    "center_pass": ("center_correct", "present"),
+    "type": ("type_correct", "present"),
+}
+
+
+def pooled(rows):
+    """Pool event counts, keeping empty images in plot counts and false detections."""
+    counts = Counter()
+    for row in rows:
+        counts.update({k: row[k] for k in ("plots", "present", "matched", "predicted", "areas", "boundaries",
+                                          "boundary_correct", "dH_correct", "center_correct", "type_correct")})
+    out = dict(counts)
+    for key, (numerator, *denoms) in RATES.items():
+        total = sum(counts[d] for d in denoms)
+        out[key] = len(denoms) * counts[numerator] / total if total else (0.0 if key == "f1" else None)
+    return out
+
+
+def intervals(rows, *, resamples=2000, seed=0):
+    """Percentile intervals. Each resampled seed carries its entire plot and all its events."""
+    rng = np.random.default_rng(seed)
+    sample = rng.integers(len(rows), size=(resamples, len(rows)), dtype=np.int32)
+    keys = {k for cols in RATES.values() for k in cols}
+    sums = {k: np.array([row[k] for row in rows])[sample].sum(axis=1) for k in keys}
+    result = {}
+    for key, (numerator, *denoms) in RATES.items():
+        total = sum(sums[d] for d in denoms)
+        if key == "f1":
+            total = np.maximum(1, total)
+        good = total > 0
+        values = len(denoms) * sums[numerator][good] / total[good]
+        result[key] = np.quantile(values, [.025, .975]).tolist() if len(values) else None
+    return result
+
+
+def from_prediction(row, plot, threshold):
+    """Restore array ranks and float32 rounding, including an empty detector output."""
+    if (row["seed"], row["digest"], row["path"], row["threshold"]) != (plot.seed, plot.digest, plot.path, threshold):
+        raise ValueError(f"Different prediction inputs for {plot.seed}")
+    fields = {k: np.asarray(v, dtype=np.float32) for k, v in row["predictions"].items()}
+    fields["boundaries"] = fields["boundaries"].reshape(-1, 2, 2)
+    fields["tag"] = fields["tag"].reshape(-1, TAG_SIZE)
+    if any(len(v) != len(fields["score"]) for v in fields.values()) or (fields["score"] < threshold).any():
+        raise ValueError(f"Invalid prediction rows for {plot.seed}")
+    return fields
+
+
+def points(t, i, valid=True):
+    """Overlay positions in full image fractions, origin at the top left."""
+    xy = [[t["event_frac"][i], 1 - t["point_y"][i]]]
+    if valid:
+        xy.extend([[x, 1 - y] for x, y in t["boundaries"][i]])
+    return np.round(np.array(xy, dtype=float), 6).tolist()
+
+
+def overlay(plot, pred):
+    t = plot.targets
+    anchors = np.flatnonzero(t["present"])
+    ground = {i: points(t, i, t["boundary_valid"][i]) for i in anchors}
+    matched, extra = [], []
+    for j, reading in enumerate(calibrate([plot], pred)):
+        detection = points(pred, j)
+        if reading is None:
+            extra.append(detection)
+        else:
+            matched.append([ground.pop(reading["event_row"]), detection])
+    return dict(matched=matched, missed=list(ground.values()), extra=extra)
+
+
+def strata(keys, events, panels, warned):
+    n = len(keys)
+    return ("0–7" if n < 8 else "8–15" if n < 16 else "16–24",
+            "0" if not events else "1–8" if events <= 8 else "9–24" if events <= 24 else
+            "25–48" if events <= 48 else "49+",
+            "Несколько панелей" if panels > 1 else "Одна панель",
+            "Без чисел по Y" if "y-numbers" in keys else "Без мутации y-numbers",
+            "Есть предупреждения" if warned else "Без предупреждений")
+
+
+def analyze_test(test, run, out, config, result):
+    if test.fingerprint != result["test_fingerprint"]:
+        raise ValueError("Wrong test split")
+    threshold = result["threshold"]
+    rows, views, groups, predictions = [], [], {}, []
+    all_plots = test.plots()
+    with (run / "predictions.jsonl").open(encoding="utf-8") as file:
+        records = iter(map(json.loads, file))
+        plots = iter(all_plots)
+        for part in test.parts:
+            with (part / "plots.jsonl").open(encoding="utf-8") as meta:
+                for rec in map(json.loads, meta):
+                    plot = next(plots)
+                    pred = from_prediction(next(records), plot, threshold)
+                    predictions.append(pred)
+                    score = evaluate([plot], [pred], threshold, config["area_baseline"])
+                    rows.append(score)
+                    n, panels = len(rec["selected_extra"]), 1 + len(rec.get("panels", ()))
+                    warned = bool(rec.get("layout_warnings"))
+                    for group in strata(rec["selected_extra"], score["present"], panels, warned):
+                        groups.setdefault(group, []).append(score)
+                    relpath = Path(os.path.relpath(part / plot.path, out)).as_posix()
+                    views.append(dict(seed=plot.seed, path=relpath, n=n, panels=panels,
+                                      keys=rec["selected_extra"], warned=warned,
+                                      **overlay(plot, pred)))
+        if next(plots, None) is not None or next(records, None) is not None:
+            raise ValueError("Unexpected plots or predictions")
+    measured = evaluate(all_plots, predictions, threshold, config["area_baseline"])
+    for key, value in measured.items():
+        if value != result["geometry"][key]:
+            raise ValueError(f"Metric differs after reading saved predictions: {key}")
+    return dict(groups={k: pooled(v) for k, v in groups.items()}, intervals=intervals(rows)), views
+
+
+def build(run, out):
+    config = json.loads((run / "config.json").read_bytes())
+    result = json.loads((run / "test.json").read_bytes())
+    audit = json.loads((out / "dataset.json").read_bytes())
+    with (run / "log.csv").open(newline="", encoding="utf-8") as f:
+        log = [{key: float(r[key]) for key in ("epoch", "seconds", "loss", "val_loss", "f1", "boundary_pass",
+                                               "dH_pass", "threshold")} for r in csv.DictReader(f)]
+    for name in ("train", "val", "test"):
+        expected = (config if name != "test" else result)[name + "_fingerprint"]
+        if audit["splits"][name]["fingerprint"] != expected:
+            raise ValueError(f"Wrong audit for {name}")
+    with closing(GeometrySet(DATA / config["data"] / "test")) as test:
+        analysis, views = analyze_test(test, run, out, config, result)
+    summary = dict(config=config, audit=audit["splits"], log=log, result=result, **analysis)
+    write_json(out / "report.json", summary)
+    template = (Path(__file__).parent / "templates/geometry_report.html").read_text(encoding="utf-8")
+    body = json.dumps(dict(**summary, views=views), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    with atomic(out / "index.html") as f:
+        f.write(template.replace("/*REPORT*/null", body.replace("<", "\\u003c")))
+    print(out / "index.html")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("name")
+    args = parser.parse_args()
+    build(ROOT / "runs" / args.name, ROOT / "reports" / args.name)
