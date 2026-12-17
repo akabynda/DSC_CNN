@@ -168,6 +168,9 @@ uses the training medians at the model's own detections and abstains on the same
 events. Errors in degrees and percent use matched answers only. `visible` and
 `hidden` refer to ΔH availability under the pilot rule. Refusal rates use matched
 peaks classified as peaks. Misclassifications as Tg are reported separately.
+`dH_reported` counts every numeric enthalpy in the output, including false detections.
+`plots_with_dH` counts affected images. `dH_outside_matched_peaks` counts numbers on
+unmatched detections and on glass transitions classified as peaks.
 
 ## Single-scale training
 
