@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSC · Проверка разметки</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#172f39;--muted:#526a74;--edge:#d7e0e2;--accent:#056b63;--paper:#fff;--wash:#eff4f4}
+body{margin:0;color:var(--ink);background:var(--wash);font:14px/1.45 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1760px;margin:auto;padding:20px 3vw 32px}
+header,nav,.row,.tools,.legend,footer,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:20px}
+h1,h2,p{margin:0}h1{font-size:23px;letter-spacing:-.6px}h2{font-size:16px}
+.note,small,.legend{color:var(--muted);font-size:13px}
+.logo{background:var(--accent);border-radius:11px;padding:8px;width:44px;height:44px;color:white}
+button,select,input{font:inherit;color:inherit;accent-color:var(--accent)}
+button,select,input[type=number]{background:var(--paper);border:1px solid #becdd0;border-radius:7px;min-height:36px;padding:7px 12px}
+button,select,label{cursor:pointer}button{font-weight:600}button:hover:enabled,.active{border-color:var(--accent);color:var(--accent);background:#e5f5f1}
+button:disabled{opacity:.42;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #58a8d1}
+.primary,.primary:hover:enabled{color:#fff;background:var(--accent);border-color:var(--accent)}
+label{display:inline-flex;align-items:center;gap:5px}input[type=checkbox]{width:16px;height:16px;margin:0}
+progress{display:block;width:170px;height:7px;margin:4px 0 0;accent-color:var(--accent)}
+nav{margin-bottom:14px}#pos{width:82px;padding:5px 7px;text-align:right}.spacer{flex:1}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 336px;gap:16px;align-items:start}
+.card{background:var(--paper);border:1px solid var(--edge);border-radius:12px;overflow:hidden}
+.tools,footer,.head{padding:12px 16px}.tools,.head{border-bottom:1px solid var(--edge)}
+.tools{gap:16px}.tools a{color:var(--accent);font-weight:600;text-decoration:none}
+#view{display:flex;overflow:auto;align-items:safe center;justify-content:safe center;height:clamp(340px,56vh,870px);background:white}
+#canvas{position:relative;flex:none}#picture{display:block;width:100%;height:100%}
+.mark,.symbol{display:inline-block;width:14px;height:14px;border:2.5px solid var(--tone);border-radius:100%;box-shadow:0 0 0 1.5px white,inset 0 0 0 1.2px white}
+.melting{--tone:#d34905}.crystallization{--tone:#006ccd;border-radius:2px}.glass_transition{--tone:#9621b8;border-radius:1px;rotate:45deg;width:12px;height:12px}
+.boundary{--tone:#006458;width:11px;height:11px;border-width:2.5px}
+.link{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:none}
+.link line{stroke:#006458;stroke-dasharray:4 3;stroke-width:1.75;vector-effect:non-scaling-stroke}
+.link.selected{display:block}
+.mark{position:absolute;translate:-50% -50%;cursor:pointer;z-index:1}
+.mark.selected{outline:2px solid #182a39;outline-offset:4px;z-index:2}
+.mark.dim{opacity:.18}.hide .mark,.hide .link,.noCenters .center{display:none}
+.legend{border-top:1px solid var(--edge);padding:11px 16px;gap:8px 18px}.legend span{display:inline-flex;align-items:center;gap:7px}
+footer{justify-content:space-between;background:#fafcfc;border-top:1px solid var(--edge)}
+.actions{gap:6px}.actions .active{box-shadow:inset 0 0 0 1px var(--accent)}
+#flag.active{color:#914008;border-color:#b95610;background:#fff3dd;box-shadow:none}
+#warnings{padding:10px 15px;background:#fff5e0;color:#7a400d;font-size:13px}
+#events{overflow:auto;max-height:clamp(260px,49vh,770px)}
+.event{display:grid;grid-template-columns:16px 1fr auto;align-items:center;text-align:left;width:100%;gap:10px;padding:10px 14px;border:0;border-bottom:1px solid #e8eded;border-radius:0;font-size:13px}
+.event small{display:block;font-weight:400;font-size:12px;margin-top:3px}.event strong{text-align:right}
+.event em{color:#904900;font-style:normal;font-weight:600}.event.active{box-shadow:inset 3px 0 var(--accent)}
+details{padding:12px 16px;overflow-wrap:anywhere;border-top:1px solid var(--edge)}summary{cursor:pointer;font-weight:600}
+#strip{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-top:12px}
+.thumb{position:relative;min-width:0;padding:5px;line-height:1;border-color:var(--edge)}
+.thumb img{height:82px;width:100%;object-fit:contain;background:white}
+.thumb small{display:block;padding:5px 0 2px}.thumb.active{border:2px solid var(--accent);padding:4px}
+.thumb b{position:absolute;top:3px;right:4px;padding:4px 6px;color:#fff;background:#a74b0a;border-radius:5px}
+#help{margin-top:14px}#empty{text-align:center;padding:56px}
+@media(max-width:980px){.layout{grid-template-columns:1fr}#view{height:50vh}.event{font-size:14px}#events{max-height:340px}nav .spacer{display:none}#strip{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:620px){main{padding:14px 10px}.tools{gap:10px}.tools .spacer{display:none}h1{font-size:19px}#filter{width:100%}#view{height:38vh}.thumb img{height:60px}}
+[hidden]{display:none!important}
+</style>
+<main>
+<header>
+ <div class="row"><svg class="logo" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 22h7c5 0 4-16 8-16s3 19 8 19h7"/><circle cx="16" cy="6" r="3" fill="#056b63"/></svg>
+ <div><h1>Проверка разметки DSC</h1><p class="note" id="summary"></p></div></div>
+ <div class="row"><div><span id="progress"></span><progress id="bar"></progress></div><button id="export">Скачать отметки</button></div>
+</header>
+<nav>
+ <select id="filter" aria-label="Отбор графиков"></select>
+ <span class="spacer"></span>
+ <button id="prev" title="Стрелка влево">← Назад</button>
+ <label><input id="pos" aria-label="Номер изображения" type="number" min="1"> <span id="count"></span></label>
+ <button class="primary" id="next" title="Стрелка вправо">Далее →</button>
+</nav>
+<div id="empty" class="card" hidden>В этой группе нет изображений. Выберите другой фильтр.</div>
+<div id="workspace">
+<div class="layout">
+ <section>
+  <div class="card">
+   <div class="tools"><a id="source" target="_blank" rel="noopener"></a><span id="size" class="note"></span><span class="spacer"></span>
+    <label><input id="marks" type="checkbox" checked>Разметка</label><label><input id="centers" type="checkbox">Пики и Tg</label>
+    <button id="zoom">Увеличить 2×</button></div>
+   <div id="view"><div id="canvas" class="noCenters"><img id="picture" alt="Исходный график DSC"></div></div>
+   <div class="legend"><span><i class="symbol boundary"></i><i class="symbol boundary"></i>Границы одного события</span><span><i class="symbol melting"></i>Плавление</span><span><i class="symbol crystallization"></i>Кристаллизация</span><span><i class="symbol glass_transition"></i>Стеклование (Tg)</span></div>
+   <footer><span id="state"></span><div class="actions"><button id="pass">✓ Принять</button><button id="flag">Перепроверить</button><button id="undo">Сбросить</button></div></footer>
+  </div>
+  <div id="strip"></div>
+ </section>
+ <aside class="card">
+  <div class="head"><h2 id="eventTitle"></h2><p class="note" id="details"></p></div>
+  <div id="warnings" hidden></div>
+  <div id="events"></div>
+  <details><summary id="keysTitle">Мутаторы</summary><p id="keys" class="note"></p></details>
+ </aside>
+</div>
+<p id="help" class="note">Нажмите на любую границу или выберите событие в списке, чтобы увидеть пару. Порядок точек не имеет значения. ← → листать · пробел скрывает метки. Панели и кривые пронумерованы с 1. Отметки хранятся в этом браузере, исходные данные не меняются.</p>
+</div>
+</main>
+<script>
+const images=/*DATA*/[];
+const el=id=>document.getElementById(id);
+const nameOf={melting:"Плавление",crystallization:"Кристаллизация",glass_transition:"Стеклование"};
+const key="dsc-review-pairs-v1-"+images[0].seed+"-"+images.length;
+const statusNames={pass:"Принято",flag:"На перепроверку"};
+let states={},index=0,subset=[],zoom=1,selected=-1;
+try{states=JSON.parse(localStorage.getItem(key)||"{}")}catch{}
+const filters={
+ all:["Все изображения",()=>true],
+ rotation:["Поворот",i=>i.angle!==0],
+ panels:["Несколько панелей",i=>i.panels>1],
+ both:["Поворот и панели",i=>i.panels>1&&i.angle!==0],
+ mass:["Разные массы в одной панели",i=>i.multi_mass],
+ mw:["Разные массы в мВт",i=>i.mw_mass],
+ warnings:["Предупреждения",i=>i.warnings.length>0],
+ cover:["Перекрытые пики или Tg",i=>i.points.some(p=>p.covered)],
+ coverPair:["Перекрытые границы",i=>i.points.some(p=>p.a_covered||p.b_covered)],
+ outsideBox:["Границы вне области осей",i=>i.points.some(p=>!p.a_inside_box||!p.b_inside_box)],
+ cells:["Одна ячейка на несколько пиков или Tg",i=>i.collisions>0],
+ new:["Ещё не просмотрены",i=>!states[i.seed]],
+ flag:["На перепроверку",i=>states[i.seed]==="flag"],
+ pass:["Приняты",i=>states[i.seed]==="pass"]
+};
+const pairs=images.reduce((s,i)=>s+i.points.length,0);
+el("summary").textContent="Пилот · "+images.length.toLocaleString("ru")+" изображений · "+pairs.toLocaleString("ru")+" пар · "+(2*pairs).toLocaleString("ru")+" точек";
+for(const [id,[label,test]] of Object.entries(filters))el("filter").add(new Option(label,id));
+function counts(){
+ for(const option of el("filter").options){
+  const [label,test]=filters[option.value];
+  option.textContent=label+" · "+images.filter(test).length;
+ }
+ const n=images.filter(i=>states[i.seed]).length;
+ el("progress").textContent="Проверено "+n+" из "+images.length;
+ el("bar").max=images.length;el("bar").value=n;
+}
+function fit(){
+ const i=subset[index];if(!i)return;
+ const scale=Math.min(el("view").clientWidth/i.w,el("view").clientHeight/i.h)*zoom;
+ el("canvas").style.width=i.w*scale+"px";el("canvas").style.height=i.h*scale+"px";
+}
+function focusEvent(n){
+ selected=selected===n?-1:n;
+ document.querySelectorAll(".mark,.link").forEach(m=>{
+  m.classList.toggle("selected",+m.dataset.id===selected);
+  m.classList.toggle("dim",selected!==-1&&+m.dataset.id!==selected);
+ });
+ [...el("events").children].forEach((b,j)=>b.classList.toggle("active",j===selected));
+ if(selected>=0){
+  el("events").children[n].scrollIntoView({block:"nearest"});
+  if(zoom>1)el("canvas").querySelector('.mark[data-id="'+n+'"]')?.scrollIntoView({block:"nearest",inline:"nearest"});
+ }
+}
+function mark(i,n,kind,x,y,temp){
+ const m=document.createElement("i");
+ m.className="mark "+kind+(kind==="boundary"?"":" center");m.dataset.id=n;
+ m.style.left=(100*x/i.w)+"%";m.style.top=(100*y/i.h)+"%";
+ m.title=(nameOf[kind]||"Граница")+" · "+temp.toFixed(2)+" °C · "+x.toFixed(1)+", "+y.toFixed(1)+" px";
+ m.onclick=()=>focusEvent(n);el("canvas").append(m);
+}
+function draw(){
+ const i=subset[index];
+ el("workspace").hidden=!i;el("empty").hidden=!!i;
+ el("prev").disabled=index<=0;el("next").disabled=index>=subset.length-1;
+ el("pos").disabled=!i;el("pos").value=i?index+1:"";el("pos").max=subset.length;
+ el("count").textContent="из "+subset.length;
+ if(!i)return;
+ selected=-1;zoom=1;el("zoom").textContent="Увеличить 2×";
+ el("source").href=i.path;el("source").textContent="№ "+i.seed+" ↗";
+ el("size").textContent=i.w+" × "+i.h+" px"+(i.angle?" · "+i.angle.toFixed(2)+"°":"");
+ el("picture").src=i.path;fit();
+ el("state").textContent=statusNames[states[i.seed]]||"Без отметки";
+ for(const s of ["flag","pass"])el(s).classList.toggle("active",states[i.seed]===s);
+ el("undo").disabled=!states[i.seed];
+ el("eventTitle").textContent="События · "+i.points.length;
+ el("details").textContent="Панели "+i.panels+"  /  Кривые "+i.curves+(i.multi_mass?"  /  Разные массы":"");
+ const notes=[];
+ const contacts={"text-curve":"текст и кривая","text-marker":"текст и маркер","text-line":"текст и линия"};
+ if(i.warnings.length)notes.push("Пересечения · "+[...new Set(i.warnings)].map(k=>contacts[k]||k).join(", "));
+ if(i.points.some(p=>p.covered))notes.push("Перекрыт пик или Tg");
+ if(i.points.some(p=>p.a_covered||p.b_covered))notes.push("Перекрыта граница");
+ if(i.points.some(p=>!p.a_inside_box||!p.b_inside_box))notes.push("Граница вне области осей");
+ if(i.collisions)notes.push("Совпадение пиков или Tg в ячейке карты 96 × 160");
+ if(i.points.some(p=>!p.inside||!p.a_inside||!p.b_inside))notes.push("Точка за пределами кадра");
+ el("warnings").hidden=!notes.length;el("warnings").textContent=notes.join(" · ");
+ el("keysTitle").textContent="Мутаторы · "+i.keys.length;el("keys").textContent=i.keys.join(", ");
+ el("events").replaceChildren();el("events").scrollTop=0;
+ el("canvas").querySelectorAll(".mark,.link").forEach(m=>m.remove());
+ i.points.forEach((p,n)=>{
+  if(p.a_inside&&p.b_inside)el("canvas").insertAdjacentHTML("beforeend",
+   '<svg class="link" data-id="'+n+'" viewBox="0 0 '+i.w+' '+i.h+'" preserveAspectRatio="none"><line x1="'+p.a_x+'" y1="'+p.a_y+'" x2="'+p.b_x+'" y2="'+p.b_y+'"/></svg>');
+  if(p.a_inside)mark(i,n,"boundary",p.a_x,p.a_y,p.a_temperature_C);
+  if(p.b_inside)mark(i,n,"boundary",p.b_x,p.b_y,p.b_temperature_C);
+  if(p.inside)mark(i,n,p.event,p.x,p.y,p.temperature_C);
+  const b=document.createElement("button");b.className="event";
+  const issues=[p.covered&&"Скрыт пик/Tg",(p.a_covered||p.b_covered)&&"Скрыта граница",
+   (!p.a_inside_box||!p.b_inside_box)&&"За осями",p.collision&&"Общая ячейка"];
+  b.innerHTML='<i class="symbol '+p.event+'"></i><span>'+nameOf[p.event]+'<small>П'+(p.panel+1)+' · К'+(p.curve+1)+' · '+p.mass_mg.toFixed(2)+' мг</small>'+
+   '<em>'+issues.filter(Boolean).join(" · ")+'</em></span><strong>'+p.a_temperature_C.toFixed(2)+' °C<br>'+p.b_temperature_C.toFixed(2)+' °C</strong>';
+  b.title=[p.a_x.toFixed(2)+", "+p.a_y.toFixed(2),p.b_x.toFixed(2)+", "+p.b_y.toFixed(2)].join(" px · ")+" px";
+  b.onclick=()=>focusEvent(n);el("events").append(b);
+ });
+ el("strip").replaceChildren();
+ const start=Math.max(0,Math.min(index-2,subset.length-6));
+ subset.slice(start,start+6).forEach((item,j)=>{
+  const b=document.createElement("button");b.className="thumb"+(item===i?" active":"");
+  const img=new Image();img.src=item.path;img.alt="";b.append(img);
+  const label=document.createElement("small");label.textContent=item.seed;b.append(label);
+  if(item.warnings.length){const icon=document.createElement("b");icon.textContent="!";icon.title="Предупреждение о компоновке";b.append(icon)}
+  b.onclick=()=>go(start+j);el("strip").append(b);
+ });
+}
+function go(n){index=Math.max(0,Math.min(subset.length-1,Math.trunc(n)||0));draw()}
+function filter(n=0){subset=images.filter(filters[el("filter").value][1]);go(n)}
+function rate(s){
+ const id=subset[index].seed;
+ if(s)states[id]=s;else delete states[id];
+ try{localStorage.setItem(key,JSON.stringify(states))}catch{el("help").textContent="Браузер блокирует сохранение. Скачайте отметки до закрытия страницы."}
+ counts();filter(index);
+}
+el("prev").onclick=()=>go(index-1);el("next").onclick=()=>go(index+1);
+el("pos").onchange=()=>go(+el("pos").value-1);el("filter").onchange=()=>filter();
+el("zoom").onclick=()=>{zoom=zoom===1?2:1;el("zoom").textContent=zoom===1?"Увеличить 2×":"Вписать";fit()};
+el("marks").onchange=()=>el("canvas").classList.toggle("hide",!el("marks").checked);
+el("centers").onchange=()=>el("canvas").classList.toggle("noCenters",!el("centers").checked);
+el("pass").onclick=()=>rate("pass");el("flag").onclick=()=>rate("flag");el("undo").onclick=()=>rate("");
+el("export").onclick=()=>{
+ const rows=["seed,path,status",...images.map(i=>[i.seed,i.path,states[i.seed]||"unreviewed"].join(","))];
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([rows.join("\r\n")],{type:"text/csv"}));
+ a.download="dsc-review.csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+document.addEventListener("keydown",e=>{
+ if(!subset.length||["SELECT","INPUT"].includes(e.target.tagName)||e.ctrlKey||e.altKey||e.metaKey)return;
+ if(e.key==="ArrowLeft")go(index-1);
+ if(e.key==="ArrowRight")go(index+1);
+ if(e.key===" "&&e.target.tagName!=="BUTTON"){e.preventDefault();el("marks").click()}
+});
+new ResizeObserver(fit).observe(el("view"));counts();filter();
+</script>
+</html>
