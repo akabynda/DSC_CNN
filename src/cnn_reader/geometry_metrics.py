@@ -2,15 +2,13 @@
 from collections import Counter, defaultdict
 
 import numpy as np
-from scipy.spatial import cKDTree
 
-from .common import MAP_H, MAP_W, boundary_error
-from .geometry_reader import calibrate
+from .common import boundary_error
+from .geometry_reader import (CELL_LIMIT, calibrate, center_candidates, check_map_scale,
+                              ignored_predictions, ignored_zone)
 from .models import group_by_tags, match_centers
 
 GRID = np.arange(1, 20) / 20
-# Same allowance for a rounded float32 coordinate as common.boundary_pass.
-CELL_LIMIT = 1 + np.finfo(np.float32).eps * max(MAP_W, MAP_H)
 
 
 def _xy(fields):
@@ -35,22 +33,24 @@ def select_threshold(plots, predictions):
         scores = _scores(p)
         # Compare in the score dtype, just like scores >= float(threshold) in evaluate.
         grid = GRID.astype(np.result_type(scores, np.float32), copy=False)
-        predicted += len(scores) - np.searchsorted(np.sort(scores), grid)
+        xy = _xy(p)
+        hidden = ignored_zone(plot.targets, xy)
+        # Hidden-zone detections are free unless assigned to a visible event below.
+        outside = np.sort(scores[~hidden])
+        predicted += len(outside) - np.searchsorted(outside, grid)
         events = _xy(plot.targets)[plot.targets["present"] > 0]
         present += len(events)
         if not len(events) or not len(scores):
             continue
-        # Distant predictions are still false positives. Only pass possible matches to
-        # the assignment solver. Two cells safely enclose the one-cell gate with rounding.
-        xy = _xy(p)
-        tree = cKDTree(events * [MAP_W, MAP_H])
-        near = tree.query_ball_point(xy * [MAP_W, MAP_H], 2, p=np.inf, return_length=True) > 0
-        order = np.flatnonzero(near)[np.argsort(scores[near])]
-        first = np.searchsorted(scores[order], grid)
+        order = center_candidates(events, xy)
+        first = np.searchsorted(np.sort(scores[order]), grid)
         for start in np.unique(first):
             if start < len(order):
-                hits, _ = match_centers(events, xy[order[start:]])
-                matched[first == start] += len(hits)
+                same = first == start
+                candidates = order[scores[order] >= grid[same][0]]
+                hits, j = match_centers(events, xy[candidates])
+                matched[same] += len(hits)
+                predicted[same] += hidden[candidates[j]].sum()
     f1 = 2 * matched / np.maximum(1, present + predicted)
     return float(GRID[f1.argmax()])
 
@@ -72,7 +72,7 @@ def _grouping(counts, curves, on, kept, i, j):
     counts["curves_right"] += len(np.unique(curves[on])) == len(np.unique(group))
 
 
-def _measure(plot, kept, counts, errors, area_baseline):
+def _measure(plot, kept, counts, errors, area_baseline, map_scale):
     t = plot.targets
     on = t["present"] > 0
     step = t["is_step"] > 0
@@ -82,7 +82,13 @@ def _measure(plot, kept, counts, errors, area_baseline):
         heat = plot.truth[row]["dH"]
         if heat is None or not np.isfinite(heat) or heat <= 0:
             raise ValueError(f"{plot.path}: invalid enthalpy for a positive peak area")
-    answers = calibrate((plot,), kept)
+    answers = calibrate((plot,), kept, map_scale=map_scale)
+    skipped = ignored_predictions(plot, kept, answers, map_scale=map_scale)
+    counts["ignored_anchors"] += int(np.count_nonzero(t.get("ignored", False)))
+    counts["ignored_predictions"] += int(skipped.sum())
+    if skipped.any():
+        kept = {k: v[~skipped] for k, v in kept.items()}
+        answers = [a for a, skip in zip(answers, skipped, strict=True) if not skip]
     j = np.array([q for q, answer in enumerate(answers) if answer is not None], dtype=int)
     i = np.array([answers[q]["event_row"] for q in j], dtype=int)
     n = int(on.sum())
@@ -96,8 +102,8 @@ def _measure(plot, kept, counts, errors, area_baseline):
     truth = t["boundaries"][i[have_pair]]
     pair = kept["boundaries"][j[have_pair]]
     centers = _xy(kept)[j[have_pair]]
-    errors["boundary"].extend(boundary_error(truth, pair))
-    errors["boundary_baseline"].extend(boundary_error(truth, np.repeat(centers[:, None], 2, axis=1)))
+    errors["boundary"].extend(map_scale * boundary_error(truth, pair))
+    errors["boundary_baseline"].extend(map_scale * boundary_error(truth, np.repeat(centers[:, None], 2, axis=1)))
 
     for row, q in zip(i, j, strict=True):
         target, answer = plot.truth[row], answers[q]
@@ -121,15 +127,18 @@ def _rate(n, total):
     return n / total if total else None
 
 
-def evaluate(plots, predictions, threshold, area_baseline=None):
+def evaluate(plots, predictions, threshold, area_baseline=None, *, map_scale=1):
     """Score present anchors. Misses fail all applicable tests. Errors require a matched value.
 
+    Unmatched predictions inside a hidden anchor's gate do not count as false positives.
+    map_scale=1 uses a common 160 x 96 gate. map_scale=2 scores in 320 x 192 cells.
     Both boundary points must fit within one map cell under the same permutation.
     Boundary error is the worst coordinate error in that pairing, in cells. The baseline
     puts both points at the detected center. The optional training median area_frac is
     converted on the same line and only when the model reports a peak. Undefined rates
     and errors are None. As in the direct reader, F1 is zero for no targets or detections.
     """
+    check_map_scale(map_scale)
     if not 0 <= threshold <= 1:
         raise ValueError("Invalid score threshold")
     if area_baseline is not None and not (np.isfinite(area_baseline) and area_baseline > 0):
@@ -140,11 +149,12 @@ def evaluate(plots, predictions, threshold, area_baseline=None):
         kept = {key: values[keep] for key, values in p.items()}
         if not all(np.isfinite(v).all() for v in kept.values()):
             raise ValueError(f"{plot.path}: non-finite detection")
-        _measure(plot, kept, counts, errors, area_baseline)
+        _measure(plot, kept, counts, errors, area_baseline, map_scale)
 
     out = {k: counts[k] for k in (
         "plots", "empty_plots", "events", "present", "peaks", "steps", "boundaries", "areas",
-        "predicted", "matched", "areas_matched", "count_right", "curves_right", "grouped_right",
+        "predicted", "matched", "ignored_anchors", "ignored_predictions", "areas_matched",
+        "count_right", "curves_right", "grouped_right",
         "pairs_total", "pairs_right", "type_correct")}
     out.update(f1=2 * counts["matched"] / max(1, counts["predicted"] + counts["present"]),
                precision=_rate(counts["matched"], counts["predicted"]),

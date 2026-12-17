@@ -6,10 +6,14 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from scipy.spatial import cKDTree
 
 from .common import MAP_H, MAP_W, load_rgb
 from .geometry import iter_plots, pad_targets
 from .models import LOG_AREA_CENTER, match_centers
+
+# The same allowance for a rounded float32 coordinate as models.match_centers.
+CELL_LIMIT = 1 + np.finfo(np.float32).eps * max(MAP_W, MAP_H)
 
 
 def batches(folder, batch_size, *, allow_missing_area=False):
@@ -22,12 +26,55 @@ def batches(folder, batch_size, *, allow_missing_area=False):
         yield {"image": torch.from_numpy(images)}, labels, plots
 
 
-def calibrate(plots, detections):
+def check_map_scale(map_scale):
+    if map_scale not in (1, 2):
+        raise ValueError("Expected map_scale 1 or 2")
+
+
+def center_candidates(events, xy):
+    """Keep possible matches in a fixed spatial order, independent of score and input order."""
+    if not len(events) or not len(xy):
+        return np.empty(0, dtype=int)
+    tree = cKDTree(events * [MAP_W, MAP_H])
+    # Two cells safely enclose the one-cell gate with the float32 allowance.
+    near = np.flatnonzero(tree.query_ball_point(xy * [MAP_W, MAP_H], 2, p=np.inf, return_length=True))
+    return near[np.lexsort((xy[near, 1], xy[near, 0]))]
+
+
+def ignored_zone(targets, xy, *, map_scale=1):
+    """Predictions inside any hidden center's gate, before protecting visible matches."""
+    check_map_scale(map_scale)
+    ignored = targets.get("ignored")
+    if ignored is None:
+        return np.zeros(len(xy), dtype=bool)
+    on = targets["present"] > 0
+    if (ignored.shape != on.shape or ((ignored != 0) & (ignored != 1)).any()
+            or ((ignored > 0) & on).any()):
+        raise ValueError("Invalid or overlapping ignored anchors")
+    centers = np.column_stack((targets["event_frac"], targets["point_y"]))[ignored > 0]
+    if not np.isfinite(centers).all():
+        raise ValueError("Non-finite ignored anchor")
+    distance = np.abs(centers[:, None] - xy[None]) * [MAP_W * map_scale, MAP_H * map_scale]
+    return (distance <= CELL_LIMIT).all(axis=2).any(axis=0)
+
+
+def ignored_predictions(plot, detections, answers, *, map_scale=1):
+    """Mask every unmatched detection in a hidden center's gate on one plot."""
+    if len(answers) != len(detections["plot"]) or detections["plot"].any():
+        raise ValueError("Expected calibration for a single plot")
+    xy = np.column_stack((detections["event_frac"], detections["point_y"]))
+    inside = ignored_zone(plot.targets, xy, map_scale=map_scale)
+    return inside & np.array([answer is None for answer in answers], dtype=bool)
+
+
+def calibrate(plots, detections, *, map_scale=1):
     """Join NumPy find_points results to ideal line metadata by anchor position alone.
 
-    The result has one entry per detection. None denotes a false positive with no calibration.
+    The result has one entry per detection. None denotes an unmatched detection, including
+    any hidden-center responses that ignored_predictions removes from evaluation.
     event_row indexes plot.truth, which also holds the event's original per-curve index.
     """
+    check_map_scale(map_scale)
     result = [None] * len(detections["plot"])
     xy = np.column_stack((detections["event_frac"], detections["point_y"]))
     for b, plot in enumerate(plots):
@@ -35,7 +82,12 @@ def calibrate(plots, detections):
         present = np.flatnonzero(t["present"])
         answers = np.flatnonzero(detections["plot"] == b)
         centers = np.column_stack((t["event_frac"], t["point_y"]))
-        true, pred = match_centers(centers[present], xy[answers])
+        events = centers[present] * map_scale
+        if np.any(t.get("ignored", False)):
+            # With overlapping gates, resolving a distance tie differently can change F1.
+            # Match the validation search's candidate ordering on plots with hidden points.
+            answers = answers[center_candidates(events, xy[answers] * map_scale)]
+        true, pred = match_centers(events, xy[answers] * map_scale)
         for i, j in zip(present[true], answers[pred], strict=True):
             o = plot.oracle[i]
             step = detections["is_step"][j] > 0

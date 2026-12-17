@@ -133,9 +133,12 @@ def fit(args, run, device, train_data, val_data):
     # For exactly ten steps the first OneCycle phase would have zero duration.
     pct = math.nextafter(0.1, 1.0) if steps == 10 else 0.1
     config = {k: v for k, v in vars(args).items() if k != "resume"}
+    previous = json.loads((run / "config.json").read_bytes()) if args.resume else None
+    if previous is not None and "map_scale" not in previous and args.map_scale == 1:
+        del config["map_scale"]
     command = ["python", "-m", "cnn_reader.geometry_train"]
     for k, v in config.items():
-        command.extend(["--" + k, str(v)])
+        command.extend(["--" + k.replace("_", "-"), str(v)])
     config.update(model="PointNet", python=platform.python_version(), torch=str(torch.__version__),
                   numpy=np.__version__, gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
                   cuda=torch.version.cuda, cudnn=torch.backends.cudnn.version() if device.type == "cuda" else None,
@@ -144,13 +147,14 @@ def fit(args, run, device, train_data, val_data):
                   train=len(train_data), val=len(val_data), train_fingerprint=train_data.fingerprint,
                   val_fingerprint=val_data.fingerprint, area_baseline=train_data.area_baseline)
     if args.resume:
-        if json.loads((run / "config.json").read_text(encoding="utf-8")) != config:
+        if previous != config:
             raise ValueError("Run settings, environment or geometry data changed")
     else:
         write_json(run / "config.json", config)
 
     plots = val_data.plots()
-    net = PointNet().to(device=device, memory_format=torch.channels_last)
+    net = PointNet() if args.map_scale == 1 else PointNet(map_scale=args.map_scale)
+    net.to(device=device, memory_format=torch.channels_last)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=steps, pct_start=pct)
     scaler = torch.amp.GradScaler("cuda", init_scale=INIT_SCALE, enabled=device.type == "cuda")
@@ -172,6 +176,11 @@ def fit(args, run, device, train_data, val_data):
         scheduler.load_state_dict(state["scheduler"])
         scaler.load_state_dict(state["scaler"])
         best, log = state["best"], state["log"]
+        if "map_scale" not in config:
+            # Legacy checkpoints predate visibility and scored every in-frame anchor.
+            for entry in log:
+                entry.setdefault("ignored_anchors", 0)
+                entry.setdefault("ignored_predictions", 0)
         publish(run, best, log)
         restore_rng(state["rng"], device)
         del state
@@ -237,6 +246,9 @@ def train(args, *, device="cuda"):
         scores = evaluate(plots, predictions, threshold, area_baseline=baseline)
         report = dict(epoch=epoch, threshold=threshold, test_fingerprint=test.fingerprint,
                       losses=losses, geometry=scores)
+        if args.map_scale != 1:
+            report["native_geometry"] = evaluate(plots, predictions, threshold, area_baseline=baseline,
+                                                map_scale=args.map_scale)
         write_predictions(run / "predictions.jsonl", plots, predictions, threshold)
         write_json(run / "test.json", report)
         print(json.dumps(report, allow_nan=False), flush=True)
@@ -251,6 +263,8 @@ def parse_args(argv=None):
     parser.add_argument("--batch", type=int, default=12)
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--map-scale", type=int, choices=(1, 2), default=1,
+                        help="Output grid multiplier. Model selection always uses the 160 x 96 tolerance.")
     parser.add_argument("--resume", action="store_true")
     return parser.parse_args(argv)
 

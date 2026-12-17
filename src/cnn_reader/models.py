@@ -1,4 +1,6 @@
 """PointNet and the conversion from detected events to DSC values."""
+import math
+
 import numpy as np
 import pandas as pd
 import torch
@@ -75,7 +77,7 @@ class Project(nn.Module):
 
 
 class PointNet(nn.Module):
-    """Whole picture in color (3 x 384 x 640) -> a map at 1/4 of the picture's size, and the ticks the curves share.
+    """Whole RGB picture (3 x 384 x 640) -> a point map (96 x 160 or 192 x 320) and shared ticks.
 
     Objects as points, as in Zhou et al. 2019: each cell says whether an event's point is there, the peak top or the
     middle of the step, and reads its precise position, two unordered boundaries, area, shape and way up. The number
@@ -83,8 +85,11 @@ class PointNet(nn.Module):
     2017. Each cell sees its own features, its place, and the profiles of its column and row, which span the picture.
     """
 
-    def __init__(self, width=256, tag=TAG_SIZE):
+    def __init__(self, width=256, tag=TAG_SIZE, *, map_scale=1):
         super().__init__()
+        if type(map_scale) is not int or map_scale not in (1, 2):
+            raise ValueError("map_scale must be 1 or 2")
+        self.map_scale = map_scale
         self.e1 = nn.Sequential(stem(32, 3), ResBlock(32, 48, 2), ResBlock(48, 48))   # 1/4
         self.e2 = nn.Sequential(ResBlock(48, 96, 2), ResBlock(96, 96))                  # 1/8
         self.e3 = nn.Sequential(ResBlock(96, 192, 2), ResBlock(192, 192))               # 1/16
@@ -99,10 +104,16 @@ class PointNet(nn.Module):
         self.heat_y = nn.Conv1d(width, 2, 1)  # tick a, tick b
         self.heat_x = nn.Conv1d(width, 2, 1)  # tick a, tick b
         self.column, self.row = nn.Conv1d(width, 64, 1), nn.Conv1d(width, 64, 1)
+        subcells = map_scale ** 2
         self.map_head = nn.Sequential(nn.Conv2d(3 * 64 + 2, 128, 1, bias=False), nn.BatchNorm2d(128), nn.ReLU(),
                                       ResBlock(128, 128), ResBlock(128, 128), nn.Conv2d(128, 10 + tag, 1))
+        if subcells > 1:
+            # Preserve the baseline's CPU random stream for the subsequent plot shuffles.
+            with torch.random.fork_rng(devices=[]):
+                self.map_head[-1] = nn.Conv2d(128, (10 + tag) * subcells, 1)
         with torch.no_grad():
-            self.map_head[-1].bias[0] = -2.19  # few cells hold a point: start at a score of 0.1 everywhere
+            # Pixel shuffle packs the subcells of each channel consecutively, starting with the heat logits.
+            self.map_head[-1].bias[:subcells] = -2.19
 
     def features(self, image):
         """The feature map at 1/4 of the picture's size."""
@@ -131,6 +142,8 @@ class PointNet(nn.Module):
         where_y = pos_y[None, None, :, None].expand(f.shape[0], 1, h, w)
         m = self.map_head(torch.cat([f, self.column(zx)[:, :, None].expand(-1, -1, h, -1),
                                      self.row(zy)[:, :, :, None].expand(-1, -1, -1, w), where_x, where_y], dim=1))
+        if self.map_scale > 1:
+            m = F.pixel_shuffle(m, self.map_scale)
         return {"map": m, "x_ticks": (F.softmax(self.heat_x(zx), dim=2) * pos_x).sum(dim=2),
                 "y_ticks": (F.softmax(self.heat_y(zy), dim=2) * pos_y).sum(dim=2)}
 
@@ -204,24 +217,36 @@ def read_cells(m, plot, row, col):
 
 
 def point_heat(row, col, present, h, w):
-    """The target map of points (plots, h, w): 1 at the cell of a point, and falling off around it."""
-    # A multi-panel image can pad every plot to hundreds of events. Bound the
-    # intermediate [batch, events, h, w] without changing the per-cell maximum.
-    y = torch.arange(h, device=row.device, dtype=torch.float32).view(1, 1, h, 1)
-    x = torch.arange(w, device=row.device, dtype=torch.float32).view(1, 1, 1, w)
-    heat = present.new_zeros((len(row), h, w))
-    for r, c, mask in zip(row.split(128, 1), col.split(128, 1), present.split(128, 1), strict=True):
-        distance = (y - r[:, :, None, None]) ** 2 + (x - c[:, :, None, None]) ** 2
-        g = torch.exp(-distance / (2 * POINT_SIGMA ** 2))
-        heat = torch.maximum(heat, (g * mask[:, :, None, None]).amax(dim=1))
-    return heat
+    """Place each Gaussian in a padded map and take the maximum at overlapping cells."""
+    # Beyond this radius exp(-d² / (2σ²)) < 2**-150, which rounds to zero in float32.
+    radius = math.ceil(POINT_SIGMA * math.sqrt(2 * 150 * math.log(2)))
+    span = torch.arange(2 * radius + 1, device=row.device)
+    sq = (span - radius) ** 2
+    kernel = torch.exp(-(sq[:, None] + sq[None, :]).float() / (2 * POINT_SIGMA ** 2))
+    stride = w + 2 * radius
+    offsets = (span[:, None] * stride + span[None, :]).flatten()
+    indices = (row * stride + col)[:, :, None] + offsets
+    values = present[:, :, None] * kernel.flatten()
+    heat = values.new_zeros((len(row), (h + 2 * radius) * stride))
+    heat.scatter_reduce_(1, indices.flatten(1), values.flatten(1), "amax")
+    return heat.view(len(row), h + 2 * radius, stride)[:, radius:radius+h, radius:radius+w]
 
 
-def focal_loss(logit, target):
+def ignored_cells(row, col, ignored, h, w):
+    """Exclude the square around each hidden anchor, scaled to one 160 x 96 map cell on each axis."""
+    cells = ignored.new_zeros((len(row), h * w), dtype=torch.float32)
+    cells.scatter_reduce_(1, row * w + col, ignored.float(), "amax")
+    ry, rx = max(1, h // MAP_H), max(1, w // MAP_W)
+    return F.max_pool2d(cells.view(len(row), h, w), (2 * ry + 1, 2 * rx + 1), stride=1, padding=(ry, rx)) > 0
+
+
+def focal_loss(logit, target, ignored=None):
     """The focal loss of Zhou et al. 2019, per point: most cells hold nothing, and cells near a point are forgiven."""
     p = torch.sigmoid(logit).clamp(1e-4, 1 - 1e-4)
     point = target > 0.999
     loss = torch.where(point, -(1 - p) ** 2 * torch.log(p), -(1 - target) ** 4 * p ** 2 * torch.log(1 - p))
+    if ignored is not None:
+        loss = loss.masked_fill(ignored & ~point, 0)  # a visible anchor in the region still contributes
     return loss.sum() / point.sum().clamp(min=1)
 
 
@@ -234,11 +259,12 @@ def point_loss(o, t):
     plot = torch.arange(m.shape[0], device=m.device)[:, None].expand_as(row)
     v = read_cells(m, plot, row, col)
     on = t["present"]
+    ignore = ignored_cells(row, col, t["ignored"], h, w) if "ignored" in t else None
     peak = on * (1 - t["is_step"])
     pair_mask = on * t.get("boundary_valid", 1)
     area_mask = peak * t.get("area_valid", 1)
     shape = bce(v["is_step"], t["is_step"], reduction="none") * on + bce(v["visual_up"], t["visual_up"], reduction="none") * peak
-    terms = {"heat": focal_loss(m[:, 0], point_heat(row, col, on, h, w)),
+    terms = {"heat": focal_loss(m[:, 0], point_heat(row, col, on, h, w), ignore),
              "event": huber(v["event_frac"], t["event_frac"], X_SCALE, on),
              "point_y": huber(v["point_y"], t["point_y"], Y_SCALE, on),
              "boundary": boundary_loss(v["boundaries"], t["boundaries"], pair_mask),
