@@ -1,134 +1,242 @@
-# Reading DSC plots from images with trained models
+# Reading DSC plots with PointNet
 
-Readers take a PNG of a DSC plot and return the values of [dsc-read-bench](https://github.com/ahbi8358/dsc-read-bench) (submodule `dsc-read-bench/`): event type, direction, onset, peak and ΔH, or the glass transition midpoint.
+[PointNet](cnn_reader/models.py) locates thermal events on a DSC plot. The
+[geometry reader](cnn_reader/geometry_reader.py) uses two interchangeable boundary
+points per event and a peak area in image fractions. The [direct experiment](cnn_reader/direct.py)
+predicts temperatures and enthalpy from the image, with an option to decline enthalpy.
+The [dsc-read-bench submodule](https://github.com/akabynda/dsc-read-bench) provides the
+[generator](dsc-read-bench/dscgen/README.md) and [mutator settings](dsc-read-bench/protocol/mutators).
 
-## Data
+## Setup and offline checks
 
-`cnn_reader/gen_data.py` draws curves with the benchmark's unchanged `generator.make_curve` and `render.draw`. Knob levels are drawn at random per seed.
+Use Python 3.14 in an activated virtual environment. Run these commands from the project root.
 
-| Split | Seeds | Plots | Use |
-|---|---|---|---|
-| train | 1,000,000 and up | 100,000 | fitting |
-| val | 2,000,000 and up | 10,000 | all choices of model and settings |
-| synth | 3,000,000 and up | 10,000 | final pass rates per knob level |
-| stress | 4,000,000 and up | 1,000 per scenario | plots outside the training distribution |
-| benchmark test | 1001-1108 | 108 | final comparison; never used for fitting or choices |
-
-`cnn_reader/check_render.py` compares re-rendered dev curves with the benchmark's PNGs pixel by pixel.
-
-### Several curves on one plot
-
-`cnn_reader/gen_multi.py` draws 1 to 3 curves on one pair of axes, with the benchmark's `make_curve` and the look of `render.draw`. Each curve has one event. `labels.csv` has one row per curve.
-
-| Split | Seeds | Plots | Use |
-|---|---|---|---|
-| multi_train | 5,000,000 and up | 30,000 | fitting |
-| multi_val | 6,000,000 and up | 10,000 | the first 2,000 pick the epoch; the other 8,000 are the holdout |
-
-Knobs, drawn at random per plot:
-
-- number of curves: 1, 2 or 3;
-- layout: `overlaid` (curves stay around one level and can cross), `shifted` (steps of 0.4 of the widest curve's range, curves can still cross), `stacked` (steps of 1.05, curves do not touch);
-- colors: `distinct` (from a palette of 7), `close` (slight shifts in hue, saturation and value around one color), `same`;
-- legend: none, or in a corner, with names that say nothing about the curve.
-
-Noise, baseline and event are drawn per curve. All curves share a 100 K window, with events within 30 K of its middle. Mass, units and plot convention are shared. An event lower than 1/5 of the highest of its plot is scaled up to 1/5, together with its baseline and noise. The truth is built by the generator's own constructions on the scaled curve. The shifts are constants, so they do not change temperatures or areas.
-
-### Several events on one curve
-
-`cnn_reader/gen_events.py` draws 1 to 3 curves on one pair of axes, with 1 to 3 events on each curve. `labels.csv` has one row per event, with `curve`, `event_number` (from left to right along the curve) and `n_events`. It reuses the knobs of the multi-curve plots: number of curves, layout, colors and legend.
-
-| Split | Seeds | Plots | Use |
-|---|---|---|---|
-| events_train | 7,000,000 and up | 30,000 | fitting |
-| events_val | 8,000,000 and up | 10,000 | the first 2,000 pick the epoch and compare the readers; the other 8,000 are the holdout |
-
-A curve is the sum of its events on one baseline, built with the functions of the benchmark's `generator.py`:
-
-- Event types are drawn independently, in any order along the curve. The settings of each event come from `draw_params`.
-- Events of one curve do not overlap. An event reaches as far as it differs by 2 % of its height from its level before or after. The events of a curve fit side by side in the 100 K window with a margin of 5 K at each edge. Their settings are drawn again if they do not fit, and the room left is split between the gaps at random. Events of different curves can overlap.
-- After a step the level of the curve stays shifted, and later events stand on the new level.
-- Baseline and noise are those of the curve's highest event, so a lower event of the curve has more noise relative to its height.
-- An event lower than 1/5 of the highest of its plot is scaled up to 1/5, with its own baseline and noise settings.
-- The truth of each event is built by the generator's constructions on that event alone.
-- `event_y` is the height on the plot, in the plot's units and sign, of the peak top or the Tg, on the curve without noise and after the vertical shift of its layout.
-
-## What is found and what is read
-
-The reader finds on the picture: `onset_x`, `peak_x`, `tg_x` (`*_frac` in the code) and `area` (`area_frac`) as fractions of the axes box, `shape` (`is_step`), `goes_up` (`visual_up`), and the positions of the first and last labeled ticks `f_a`, `f_b` on x and `g_a`, `g_b` on y, as fractions of the box, y counted from the bottom.
-
-A VLM reads what is written: tick values `x_a`, `x_b`, `y_a`, `y_b`, axis multiplier `M`, units, exo word, sample mass, heating rate. These readings are not produced by a VLM here: `common.add_oracle` takes them from the axes the plot was drawn with, so they carry no reading errors. No plot of the val split has an offset text, so `M` = 1 throughout; `add_oracle` stops on a plot that has one.
-
-Formulas, in `common.values`:
-
-- xspan = (x_b - x_a) / (f_b - f_a); xlim0 = x_a - f_a xspan; yspan = M (y_b - y_a) / (g_b - g_a).
-- T = xlim0 + frac xspan - K0, with K0 = 273.15 on a K axis and 0 on a °C axis.
-- ΔH = area xspan yspan / (rate m), with rate in K/s, and m the mass in mg on a mW axis and 1 on a W/g axis.
-- Type: glass transition if `shape` is a step; crystallization if `goes_up` = (exo is up); melting otherwise. Direction: exo for crystallization, otherwise endo.
-- Ticks found in the wrong order give NaN, which counts as a miss.
-
-## Readers
-
-Input to all readers is ink = 1 - min(R, G, B). `common.find_axes` locates the axes box from the spine lines; a plot without top and right spines is unreadable for readers that use it.
-
-- `direct`: one CNN on the whole picture (384 x 640), no axes box and no mask. Encoder and decoder to 1/4 resolution, attention across rows and across columns, then soft-argmax along x (`onset_x`, `peak_x`, `tg_x`, `f_a`, `f_b`) and along y (`g_a`, `g_b`); `area`, `shape` and `goes_up` from the pooled profiles. All its fractions refer to the whole picture (`common.in_image`).
-- `SetNet` (`cnn_reader/train_multi.py`): `direct` for several curves. The input is RGB, as ink per channel. The net has 3 slots, and each gives one curve's event position (the peak top or Tg), onset, `area`, `shape`, `goes_up`, and a flag for whether the slot holds a curve, so the net counts the curves itself. The ticks are given once. Slots have no set order: in training each plot's slots are matched to its true curves at the least total loss (`scipy.optimize.linear_sum_assignment`), and slots left over only learn to switch their flag off. In scoring, a plot's answers are matched to its true curves at the least total error in pass marks; a curve with no answer is a miss. This scoring shows whether the set of values is right, and not which name a curve has.
-- Readers of plots with several events on each curve (`cnn_reader/train_events.py`), all with the input and encoder of `SetNet`, and the same ticks:
-  - `flat`: `SetNet` with 9 slots, one event each, in no set order. Each slot also gives a tag of 8 numbers.
-  - `nested`: the same net, with no tags. Slots come in 3 blocks of 3. In training, each block is matched to one true curve and its slots to that curve's events, at the least total loss of the plot. The block an answer comes from is its curve.
-  - `map`: a map at 1/4 of the picture's size (96 x 160 cells), objects as points as in Zhou et al. 2019. Each cell gives a score for holding an event's point (the peak top or the middle of the step), the exact point, onset, `area`, `shape`, `goes_up`, and a tag. It sees its own features, its place, and the profiles of its column and row. The number of events is not fixed. Answers are the local peaks of the score above a threshold, chosen on the 2,000 plots that pick the epoch.
-  - Tags say which curve an event is on, as in Newell et al. 2017: in training, the squared distance of two tags gives the chance that their events are on one curve. In reading, answers join while the average squared distance of their tags is below 1.
-- `struct`: separate CNNs on the plot area (soft-argmax positions, as in Schmidt et al. 2019; area, shape, way up) and on the x and y strips (tick positions). The strips include the tick labels, which tell labeled ticks from minor ones.
-- `classical_trace`: gradient boosting on the curve digitized from the pixels, and on PCA components of the strips for the ticks.
-- `classical_whole`: gradient boosting on PCA components of the whole downscaled picture.
-- `e2e`: reference that takes nothing from a VLM: a CNN from the whole picture (400 x 640) to temperatures, ΔH and type.
-
-## Scoring
-
-`cnn_reader/benchmark.py` builds each reply in the benchmark's answer format and scores it with its `score.score_reply`, after `score.load_curves` checks `SHA256SUMS`. Pass marks: 2 K for temperatures, 10 % for ΔH. A value not read counts as a fail. The unit of analysis is one curve. Intervals are Wilson 95 %. Comparisons with the benchmark's vision readers use the exact McNemar test on the same curves, Holm-corrected over all comparisons of one evaluation. Those readers read the axes themselves, unlike `struct` and `classical_*`.
-
-`train_events.py` scores all its readers alike. Values: a plot's answers are matched to its true events at the least total error in pass marks, whatever curves the reader puts them on, with the marks above. Grouping, per plot: is the number of events right, is the number of curves right, and is every pair of events put on one curve or on two as drawn. `grouped` means that the number of events is right, each event has an answer, and all pairs are right. `all right` means that the plot is also right in every value of every event. This shows that events are on the right curves, and not which name a curve has.
-
-For the test set, `evaluate.test_oracle` redraws each plot from its seed to get its axes and compares it with the committed PNG. `geometry_errors` reports the reader's own outputs separately from the values.
-
-## Stress scenarios
-
-`cnn_reader/stress.py`: a control, and one change at a time: font, dpi, figure size, line color and width, JPEG at quality 40, no top and right spines, a 60 K or 200 K window, Lorentzian peaks, doubled noise. The truth of a shifted curve comes from the generator's constructions on that curve.
-
-## Commands
-
-Clone with `git clone --recurse-submodules -c core.autocrlf=false <url>`: `score.py` checks the test set byte for byte. `pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130`. Python 3.14. Run from `cnn_reader/`:
-
-```bash
-python -X utf8 -m pytest -q test_common.py test_models.py test_benchmark.py test_stress.py test_classical.py test_multi.py test_events.py test_event_nets.py
-python -X utf8 check_render.py
-python -X utf8 gen_data.py val 10000
-python -X utf8 gen_data.py synth 10000
-python -X utf8 gen_data.py train 100000
-python -X utf8 train.py direct --n-train 30000 --epochs 10 --workers 10 --name direct_step1
-python -X utf8 gen_multi.py multi_val 10000
-python -X utf8 gen_multi.py multi_train 30000
-python -X utf8 train_multi.py train --n-train 30000 --epochs 15 --name set_k3
-python -X utf8 train_multi.py evaluate set_k3
-python -X utf8 gen_events.py events_val 10000
-python -X utf8 gen_events.py events_train 30000
-python -X utf8 train_events.py train flat --n-train 30000 --epochs 15 --name events_flat
-python -X utf8 train_events.py train nested --n-train 30000 --epochs 15 --name events_nested
-python -X utf8 train_events.py train map --n-train 30000 --epochs 15 --name events_map
-python -X utf8 train_events.py evaluate events_flat --on selection
-python -X utf8 train_events.py evaluate events_nested --on selection
-python -X utf8 train_events.py evaluate events_map --on selection
-python -X utf8 train_events.py evaluate events_flat
-python -X utf8 train_events.py evaluate events_nested
-python -X utf8 train_events.py evaluate events_map
-python -X utf8 train.py struct --epochs 6 --workers 6 --name struct
-python -X utf8 train.py e2e --epochs 8 --workers 6 --name e2e
-python -X utf8 classical.py whole
-python -X utf8 classical.py trace
-python -X utf8 evaluate.py synth struct e2e classical_whole classical_trace
-python -X utf8 evaluate.py test struct e2e classical_whole classical_trace
-python -X utf8 stress.py generate
-python -X utf8 stress.py evaluate struct e2e classical_trace
+```sh
+git -c core.autocrlf=false submodule update --init --recursive
+python -m pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130
+python -B -X utf8 -m pytest -q -p no:cacheprovider
 ```
 
-`gen_data.py`, `train.py` and `classical.py` fix their seeds; `train.py` stores its arguments and versions in `runs/<name>/config.json`. `papers/`, `cnn_reader/data/` and `cnn_reader/runs/` are not tracked.
+Pytest discovers the reader tests in `cnn_reader/`. They use hand-written labels and the
+benchmark's committed examples. Some scripts in the submodule call external APIs on import.
+
+To inspect the generator configuration without drawing a plot, run this from `dsc-read-bench/`.
+
+```sh
+python -B -X utf8 -m dscgen check --sample 0
+```
+
+The default protocol has all mutators switched off.
+
+## Visual pilot
+
+The [pilot configuration](cnn_reader/pilot.yaml) samples one to four curves per panel
+and one to three events per curve. It includes rotated images and figures with multiple
+panels. The direct experiment uses this pilot. Run generation from
+`dsc-read-bench/` with an empty output directory.
+
+```sh
+python -B -X utf8 -m dscgen generate ../cnn_reader/pilot.yaml 1000 90000000 ../cnn_reader/data/pilot --workers 6
+```
+
+From the project root, check the existing files and build the review page.
+
+```sh
+python -B -X utf8 cnn_reader/pilot.py cnn_reader/data/pilot --expected 1000
+```
+
+Open `cnn_reader/data/pilot/review.html` next to the image folders. The two identical markers
+for an event show its extrapolated boundaries. Select either marker or the event in the list
+to highlight the pair. Peak and Tg anchors can be shown separately. Filters include layout
+warnings, covered boundaries, points outside the axes and anchors sharing a 96 × 160 map cell.
+Each review decision applies to the whole image. The browser stores these decisions by
+seed when local storage is available. Export decisions as CSV to keep a copy. No filter
+edits the dataset.
+
+`points.csv` contains one row per event. The `a_*` and `b_*` columns hold two interchangeable
+points from the generator's `start_*` and `end_*` fields. Both points belong to the same event,
+including on glass transitions. The unprefixed coordinates locate the peak or Tg anchor.
+Pixel coordinates start at the top left of the final image. The fractional y coordinate
+counts from the bottom. CSV identifiers for panels and curves start at zero, while the
+viewer numbers both from one. The script checks
+the image hashes, event identifiers and physical values against `plots.jsonl`. It also
+reprojects the events from the transformed corners of each panel, with a numerical tolerance
+of 10⁻⁶ pixel. `inspection.json` reports the checks and counts. A point on the noise-free
+curve can differ from the most extreme noisy pixel.
+
+## Geometry and ideal calibration
+
+[The label processor](cnn_reader/geometry.py) streams `plots.jsonl` and `labels.csv` in
+seed order, including plots with no events. It checks identifiers, transformed corners,
+physical values, points and flags between the two files. Peak or glass transition
+midpoint (Tg) is the anchor. Use the label audit to check the inverse transform without
+running a network. For datasets generated before area labels, add `--allow-missing-area`.
+This masks area supervision. A partial set of area fields is an error.
+
+```sh
+python -B -X utf8 cnn_reader/geometry_reader.py cnn_reader/data/pilot_no_y
+```
+
+In Python from `cnn_reader/`, a batch keeps three parts separate.
+
+```python
+from geometry_reader import batches, calibrate
+from models import PointNet, find_points, point_loss, to_numpy_readings
+
+inputs, targets, plots = next(batches("data/pilot_no_y", batch_size=4))
+model = PointNet()
+output = model(inputs)
+loss, terms = point_loss(output, targets)
+predictions = to_numpy_readings(find_points(output))
+values = calibrate(plots, predictions)
+```
+
+* `inputs` holds only the 384 × 640 RGB ink tensor. Coordinates in `targets` are
+  `x / img_W` and `1 − y / img_H`. The peak and Tg anchors in the image contribute
+  to the map. A pair contributes only when both points are known and in the image.
+  Covered points retain their flags and are included. Empty slots are masked.
+  Branches of a curve share its group within a panel. A batch needs no shared ticks.
+* `area_frac` is the generator's integral for the entire isolated peak, transformed
+  to final pixels squared and divided by image width times height. The generator also
+  exports `area_px2` and `area_axes_frac`. Cropping can make a fraction exceed 1.
+  Positive fractions train the log₁₀ area. Zero, missing and Tg areas have no log target.
+* `plots` holds both physical answers and separate ideal calibration per line.
+  `calibrate` matches detections one-to-one within one map cell on both axes,
+  using only anchor positions. Each matched detection gets its line's calibration.
+  Unmatched detections return `None`. This evaluates geometric predictions under
+  ideal axis reading and line association, including on plots with hidden numbers.
+  It does not measure optical reading of the axes.
+
+The inverse affine transform of each panel maps an anchor or either boundary to
+temperature in °C, including on rotated, inverted or stretched plots. For enthalpy,
+divide the predicted image fraction by the absolute determinant of the panel's two
+normalized edge vectors. Multiply by the absolute product of the axis spans, then
+divide by the vertical conversion factor, the scan rate in K/s and, for mW, the
+sample mass in mg. The result is J/g. The audit checks temperatures to 10⁻⁷ K
+and enthalpies to 10⁻⁸ times the larger of 1 J/g and the reference magnitude.
+
+## Direct pilot with abstention
+
+Generate the paired version in a fresh directory from `dsc-read-bench/`. Use the same
+configuration and seeds as the pilot, with `y-numbers` hiding the vertical tick labels.
+The renderer can change the layout when the numbers disappear.
+
+```sh
+python -B -X utf8 -c "from dscgen import load, generate; generate(load('../cnn_reader/pilot.yaml').set('y-numbers', on=True), 1000, 90000000, '../cnn_reader/data/pilot_no_y', workers=6)"
+```
+
+Run from the project root with CUDA. Use a new run name for each fit.
+
+```sh
+python -B -X utf8 cnn_reader/direct_train.py --data pilot --paired pilot_no_y --train 800 --val 100 --test 100 --epochs 8 --batch 12 --seed 0 --name direct_pilot
+python -B -X utf8 cnn_reader/direct_predict.py cnn_reader/runs/direct_pilot/best.pt cnn_reader/data/pilot/90000/90000998.png
+```
+
+The trainer splits the original images in seed order, then joins copies to the
+same partition by seed. It verifies image hashes, event types and temperatures.
+Each pair is dependent. The 100 test seeds are held out from fitting and selection.
+This pilot assumes a labeled temperature axis, documented units and a title with
+scan rate. All anchors must be in frame.
+
+For peaks, the training label for an available ΔH requires vertical tick numbers,
+a labeled unit and a scan rate. W/g and mW/mg are mass-normalized. For mW, the
+title must give the mass. Multiple different masses require a legend with a unique
+curve label and a style identifying a single mass by color, dash or markers.
+Line width alone is ignored after resizing. This rule approximates readability.
+Glass transitions have no ΔH. The network sees only the raster. A separate logit
+learns availability on peaks. Missing ΔH contributes no regression loss.
+At inference a predicted peak needs an availability probability of at least 0.5
+to report ΔH. Other readings use JSON `null` for `dH_J_g`.
+
+The training mean and standard deviation of center temperatures standardize all
+three temperatures in °C. Only available training peaks determine the mean and
+standard deviation of ln(ΔH). The model uses Smooth L1 for these regressions,
+choosing the cheaper assignment of the two boundary temperatures per event.
+It uses focal loss for the map, cross entropy for type and binary cross entropy
+for availability. Validation loss is the image-count-weighted mean of batch
+losses, with zero heat loss in batches without measurable peaks. It depends on
+the fixed batch size and order (originals first, then copies). Its minimum selects
+the checkpoint. The detection threshold maximizes validation F1 on 0.05 to 0.95
+in steps of 0.05 at that epoch.
+
+`runs/direct_pilot/` under `cnn_reader/` holds the configuration, log, weights,
+`test.json` and per-image `predictions.jsonl`. Test results are descriptive.
+One-to-one matching uses the same one-cell anchor rule as the geometry reader.
+Pass counts include misses in their denominators. Temperature tolerance is 2 K
+per value in either boundary order, and ΔH tolerance is 10%. The median baseline
+uses the training medians at the model's own detections and abstains on the same
+events. Errors in degrees and percent use matched answers only. `visible` and
+`hidden` refer to ΔH availability under the pilot rule. Refusal rates use matched
+peaks classified as peaks. Misclassifications as Tg are reported separately.
+
+## Single-scale training
+
+Each split is a separate `dscgen` output directory under `cnn_reader/data/`. The [single-scale trainer](cnn_reader/train_events.py) uses
+`events_train/` for fitting and `events_val/` for validation. Each row of `labels.csv` describes
+one event. Image paths are relative to the split directory. Rows for a seed must be contiguous.
+The loader counts plots with event rows in file order. Failed seeds leave gaps, and plots with
+no events appear only in `plots.jsonl`. Check the written and failed counts in `run.json`.
+
+Training reads final image coordinates from `labels.csv`. The peak or glass transition
+midpoint (Tg) is the anchor for one event. Each anchor has two boundaries. On a peak
+these come from extrapolation at both edges. On a step they are the intersections of the
+tangent with the two baseline levels. The loader requires finite coordinates for the
+anchor and both boundaries, including covered points. It divides x by `img_W` and uses
+`1 − y / img_H` for height. Padding to the largest event count in a split is masked in
+the loss. Two anchors in the same map cell share a single prediction.
+
+This trainer assumes one shared set of axes, heating at 10 K/min, °C with mW or K with W/g,
+regular ticks and the original axes geometry. The decoder uses one mass per plot for mW.
+The generator can assign different masses to different curves, so the loader rejects
+those mW plots. W/g is already normalized by mass. The trainer reads the generator's
+image area when present. For older single-scale data it derives the target from ΔH.
+Tick supervision uses the original axes box. For transformed figures, multiple panels
+or different rates per curve use the geometry reader above.
+
+### Single-scale model and evaluation
+
+The network receives three channels of ink (`1 − RGB / 255`) at 384 × 640 pixels. A 96 × 160
+map predicts event scores, anchor positions, two boundary offsets in x and y, area, shape,
+vertical direction and an eight-value tag. Local score maxima identify peaks and glass
+transition midpoints. Average-linkage clustering groups events on the same plot at a
+squared tag distance of 1.
+
+Each boundary position is the center of the anchor cell plus 0.1 times its predicted
+offset in image fractions. The two outputs have no assigned recording direction. For each
+event the loss compares both assignments of the complete points. Each assignment costs
+the mean Smooth L1 over the four coordinates, with x errors scaled by 110 and y errors
+by 100. The smaller cost is averaged over all present events, including Tg, and enters
+the total loss once.
+
+The model predicts the positions of the first and last labeled ticks. [The conversion code](cnn_reader/common.py)
+takes their values, units, mass and exothermic direction from the labels. Temperatures use the
+linear scale between ticks. Enthalpy in J/g is the predicted fractional area times both axis
+spans, divided by the heating rate in K/s and the mass in mg for mW, or by the rate alone for W/g.
+
+[Training and evaluation](cnn_reader/train_events.py) use CUDA. The first 2,000 labeled plots
+of `events_val` select the epoch and score threshold. Selection needs both peaks and glass
+transitions to define all seven rates. The rest of the split forms the holdout. Predictions
+are matched to true events within each plot. For each candidate match, boundary error is
+the smaller of the two maximum absolute coordinate errors in map cells. The matching
+cost adds this error to the anchor temperature error in units of 2 K, the relative enthalpy
+error in units of 10% for two peaks, and a 1,000 penalty for a peak/step mismatch.
+Invalid ticks fail the affected physical checks. Their matching penalty preserves the
+image-space error so geometrically correct pairs can still match.
+
+`boundary_pass` counts an event if a single assignment puts both boundaries within
+one cell on both axes (1/160 of image width and 1/96 of height). Missing answers fail.
+Peak and Tg temperature tolerance is 2 K, and enthalpy tolerance is 10%. The epoch score
+averages count, grouping, type, boundary, peak, enthalpy and Tg pass rates. Grouping
+requires the correct event count and agreement on which event pairs share a curve.
+In the evaluation CSV, `boundary_%` measures localization of boundary pairs and
+`pairs_%` measures grouping of events by curve.
+
+Inspect the commands from the project root without starting a run.
+
+```sh
+python -X utf8 cnn_reader/train_events.py train map --help
+python -X utf8 cnn_reader/train_events.py evaluate --help
+```
+
+Datasets, logs and checkpoints under `cnn_reader/data/` and `cnn_reader/runs/` are local and
+ignored by Git.
