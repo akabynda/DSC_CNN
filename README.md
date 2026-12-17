@@ -5,19 +5,21 @@ differential scanning calorimetry plots. It predicts the center of each event, t
 interchangeable boundary points, peak area and curve membership. The
 [geometry experiment](docs/geometry.md) converts these predictions to physical
 units using the generator's calibration for each matched line.
-The geometry reader retains hidden points in the labels and masks them in training
-and evaluation. An incomplete pair leaves a visible center available for learning.
+The [visibility policy](docs/geometry.md#visibility) preserves hidden coordinates
+for auditing. Training and evaluation use the visible endpoints of each visible
+event. A single visible endpoint is scored separately. Peak area and enthalpy
+require both endpoints and the center.
 
 | Path | Contents |
 | --- | --- |
-| [src/cnn_reader/](src/cnn_reader/) | Readers, PointNet, training, metrics and report templates |
+| [src/cnn_reader/](src/cnn_reader/) | Readers, PointNet, training, metrics and statistical analysis |
 | [tests/](tests/) | Offline checks with synthetic fixtures |
 | [experiments/](experiments/) | Sampling plans for the geometry experiment and visual pilot |
 | [docs/](docs/) | Methods, assumptions and evaluation procedures |
 | [dsc-read-bench/](https://github.com/akabynda/dsc-read-bench) | Pinned generator submodule with [mutator settings](dsc-read-bench/protocol/mutators) |
-| `data/` | Local input shards, labels and review images |
+| `data/` | Local input shards and labels |
 | `runs/` | Local checkpoints, logs and predictions |
-| `reports/` | Local dataset audits, metrics and interactive reports |
+| `reports/` | Local dataset audits and numerical results |
 
 ## Setup and offline checks
 
@@ -63,9 +65,9 @@ To limit CPU use, set `OPENBLAS_NUM_THREADS` and `OMP_NUM_THREADS` to 1 per proc
 Add `--resume` to the same training command to recover the last complete epoch.
 Use a fresh name for a separate experiment. Put its audit in `reports/<name>/dataset.json`.
 
-Open `reports/geometry_mix/index.html` locally. Keep `data/geometry_mix/test`
-in place for the interactive overlay. The report command checks the saved
-predictions against `runs/geometry_mix/test.json` without executing the network again.
+The report command checks the saved predictions against `runs/geometry_mix/test.json`
+without executing the network again. It writes `reports/geometry_mix/report.json`
+with pooled metrics, group counts and bootstrap intervals.
 
 ## Comparing maps on an existing dataset
 
@@ -84,12 +86,10 @@ python -B -X utf8 -m cnn_reader.geometry_train --data geometry_visible --name vi
 python -B -X utf8 -m cnn_reader.compare_maps --data geometry_visible --baseline geometry_mix --standard visible_160 --dense visible_320 --output reports/visible_maps
 ```
 
-Repeat the replay command to resume verified shards. Keep `data/geometry_visible/test`
-beside the report tree. Open `reports/visible_maps/index.html` to switch models on
-the same plot and inspect hidden coordinates and excluded predictions. Aggregated
-metrics, paired differences and intervals are in `reports/visible_maps/report.json`.
+Repeat the replay command to resume verified shards. Aggregated metrics, paired
+differences and intervals are in `reports/visible_maps/report.json`.
 
 ## Other protocols
 
-- [Visual inspection and direct prediction with abstention](docs/pilot.md)
+- [Pilot data and direct prediction with abstention](docs/pilot.md)
 - [PointNet with a shared axis calibration](docs/single-scale.md)

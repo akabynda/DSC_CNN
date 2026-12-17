@@ -1,4 +1,4 @@
-# Visual pilot
+# Pilot data and direct prediction
 
 The [pilot configuration](../experiments/pilot.yaml) samples one to four curves per panel
 and one to three events per curve. It includes rotated images and figures with multiple
@@ -9,26 +9,17 @@ panels. The direct experiment uses this pilot. Run generation from
 python -B -X utf8 -m dscgen generate ../experiments/pilot.yaml 1000 90000000 ../data/pilot --workers 6
 ```
 
-From the project root, check the existing files and build the review page.
+From the project root, verify the existing files and export the event coordinates.
 
 ```sh
 python -B -X utf8 -m cnn_reader.pilot data/pilot --expected 1000
 ```
 
-Open `data/pilot/review.html` next to the image folders. The two identical markers
-for an event show its extrapolated boundaries. Select either marker or the event in the list
-to highlight the pair. Peak and Tg anchors can be shown separately. Filters include layout
-warnings, covered boundaries, points outside the axes and anchors sharing a 96 × 160 map cell.
-Each review decision applies to the whole image. The browser stores these decisions by
-seed when local storage is available. Export decisions as CSV to keep a copy. No filter
-edits the dataset.
-
 `points.csv` contains one row per event. The `a_*` and `b_*` columns hold two interchangeable
 points from the generator's `start_*` and `end_*` fields. Both points belong to the same event,
 including on glass transitions. The unprefixed coordinates locate the peak or Tg anchor.
 Pixel coordinates start at the top left of the final image. The fractional y coordinate
-counts from the bottom. CSV identifiers for panels and curves start at zero, while the
-viewer numbers both from one. The script checks
+counts from the bottom. CSV identifiers for panels and curves start at zero. The script checks
 the image hashes, event identifiers and physical values against `plots.jsonl`. It also
 reprojects the events from the transformed corners of each panel, with a numerical tolerance
 of 10⁻⁶ pixel. `inspection.json` reports the checks and counts. A point on the noise-free
