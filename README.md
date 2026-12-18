@@ -10,6 +10,10 @@ for auditing. Training and evaluation use the visible endpoints of each visible
 event. A single visible endpoint is scored separately. Peak area and enthalpy
 require both endpoints and the center.
 
+The [visual targets](docs/geometry.md#event-appearances) include visible repeats
+in zooms and insets, plus the events on calculated curves. The generator stores
+their source links in `plots.jsonl` for separate interpretation and evaluation.
+
 | Path | Contents |
 | --- | --- |
 | [src/cnn_reader/](src/cnn_reader/) | Readers, PointNet, training, metrics and statistical analysis |
@@ -71,8 +75,9 @@ with pooled metrics, group counts and bootstrap intervals.
 
 ## Comparing maps on an existing dataset
 
-Fresh generation includes point visibility. To compare against a saved run whose
-labels predate visibility, keep the original dataset, predictions and configuration.
+Fresh generation includes point visibility and all event appearances. Existing
+target caches retain their original scope. To compare against a saved run with
+earlier labels, keep the original dataset, predictions and configuration.
 Replay the same seeds into a **new** directory with the pinned generator. The
 following commands assume an existing unmasked `geometry_mix` run and its data.
 Use the original Python and rendering environment. Set `OPENBLAS_NUM_THREADS` and

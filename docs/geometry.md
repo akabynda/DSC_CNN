@@ -53,6 +53,29 @@ divide by the vertical conversion factor, the scan rate in K/s and, for mW, the
 sample mass in mg. The result is J/g. The audit checks temperatures to 10⁻⁷ K
 and enthalpies to 10⁻⁸ times the larger of 1 J/g and the reference magnitude.
 
+## Event appearances
+
+An observation for the point map is one appearance of an event. Training and
+evaluation use the same visibility rules at every location. A peak in a zoom
+and its source have independent coordinates, area fractions and eligibility.
+The calculated line contributes its own centers, endpoints and peak areas.
+Return branches share a curve group within a view. Repeated views and calculated
+lines have separate groups. A limit on sampled physical events applies before
+counting appearances.
+
+The [generator record](../dsc-read-bench/dscgen/README.md#event-appearances)
+stores the complete reference, including hidden points and event provenance.
+The CNN export selects `image.table = all` with `image.appearances = dsc-appearances-v1`.
+The default benchmark table selects `measured`. In either case, `scene_id` and
+`provenance.event_id` link copies of a signal event within the figure.
+`provenance.derived_from` links a calculated event to its measured source.
+These fields support separate evaluation of interpretation and duplicate
+identification. They never enter the network input, loss or geometric matching.
+Keep all views of a figure in the same split.
+
+Use a new dataset directory for generation or replay and pass its name with
+`--data` for training. Archived target caches keep their original rows.
+
 ## Visibility
 
 The [generator](../dsc-read-bench/dscgen/README.md#point-visibility) exports
@@ -113,7 +136,8 @@ cover archive bytes, including ZIP metadata.
 The [replay command](../src/cnn_reader/relabel.py) takes the original successful
 seeds in order, copies failed attempts and checks the selected mutators, original
 image digest, exact network RGB bytes and existing CSV values before publishing
-each shard. Source split hashes, versions and the replay code digest are kept in
+each shard. When replaying a physical table, only additional curves declared by
+the generator may add rows. Source split hashes, versions and the replay code digest are kept in
 `dataset.json`. The output keeps its own copies of the input archives and test images.
 
 ## Training
