@@ -137,6 +137,36 @@ def test_replay_refuses_changed_examples_without_publishing(replay_set, monkeypa
     assert not list((output / "train").iterdir())
 
 
+def test_replay_can_add_mapped_events_without_relaxing_primary_checks(replay_set, monkeypatch):
+    source, output, _ = replay_set
+    render = gen.render
+
+    def add_copy(job):
+        item = render(job)
+        if job[0] != 103:
+            return item
+        rec = json.loads(item["record"])
+        rec["image"]["appearances"] = gen.APPEARANCE_POLICY
+        rec["appearances"] = [dict(rec["curves"][0], index=1)]
+        item["record"] = json.dumps(rec)
+        row = next(csv.DictReader(io.StringIO(item["csv"]), gen.COLUMNS))
+        repeated = io.StringIO(newline="")
+        csv.DictWriter(repeated, gen.COLUMNS).writerow(dict(row, curve=1))
+        item["csv"] += repeated.getvalue()
+        return item
+
+    monkeypatch.setattr(gen, "render", add_copy)
+    replay.relabel(source, output, 1, splits=["train"])
+    with np.load(output / "train/0000002/targets.npz") as cached:
+        assert cached["present"].tolist() == [1, 1]
+        assert cached["curve"].tolist() == [0, 1]
+        assert cached["endpoint_valid"].tolist() == [[True, False], [True, False]]
+    audit = check_split(output / "train", fixtures.plan(), set())
+    assert audit["additional_events"] == 1
+    assert audit["events"] == 3
+    assert audit["single_boundaries"] == 2
+
+
 def test_replay_rejects_mixed_versions_paths_and_corruption(replay_set, monkeypatch):
     source, output, _ = replay_set
     for other in (source, source / "inside", source.parent):
