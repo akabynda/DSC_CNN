@@ -16,7 +16,7 @@ import numpy as np
 from filelock import FileLock
 
 from . import synthesis as gen
-from .geometry import VISIBILITY_POLICY
+from .geometry import VISIBILITY_POLICY, includes_appearances
 
 FILES = ("plots.jsonl", "labels.csv", "targets.npz", "rgb.zip", "failed.jsonl")
 FLAGS = {f"{p}_hidden" for p in ("peak", "tg", "onset", "start", "end", "left", "right")}
@@ -47,7 +47,8 @@ def _description(source):
     provenance = dict(dataset=gen.digest(source / "dataset.json"), versions=base["versions"],
                       splits={s: gen.digest(source / s / "manifest.json") for s in splits},
                       code_sha256=_code_digest())
-    return {**base, "versions": gen.versions(), "visibility": VISIBILITY_POLICY, "relabel": provenance}
+    return {**base, "versions": gen.versions(), "visibility": VISIBILITY_POLICY,
+            "appearances": gen.APPEARANCE_POLICY, "relabel": provenance}
 
 
 def _check_files(path, meta):
@@ -143,6 +144,19 @@ def _check_scene(plan, old, new, archive, rgb_hash):
         raise ValueError(f"Replay changed configuration or pixels at seed {seed}")
 
 
+def _additional_rows(old, new):
+    """Only newly declared appearance IDs may add rows to an archived physical table."""
+    if includes_appearances(old):
+        return set()
+    extra = set()
+    for panel in [new, *new.get("panels", ())]:
+        for curve in panel.get("appearances", ()):
+            if curve["index"] < panel["n_curves"]:
+                raise ValueError(f"Replay reused an original curve at seed {new['seed']}")
+            extra.add((curve["panel"], curve["index"]))
+    return extra
+
+
 def _write_labels(old, folder, plan, results, originals):
     if originals:
         (folder / "originals").mkdir()
@@ -156,11 +170,16 @@ def _write_labels(old, folder, plan, results, originals):
         if not {"seed", "panel", "curve", "branch", "event_number", "event_index"} <= fields <= set(gen.COLUMNS):
             raise ValueError(f"Incompatible CSV columns at {old}")
         csv.DictWriter(labels, gen.COLUMNS).writeheader()
-        count = 0
+        count = added = 0
         for rec in map(json.loads, records):
             new, table, rgb = next(results)
-            _check_scene(plan, rec, json.loads(new), archive, rgb)
+            current = json.loads(new)
+            _check_scene(plan, rec, current, archive, rgb)
+            extra = _additional_rows(rec, current)
             for row in csv.DictReader(io.StringIO(table), gen.COLUMNS):
+                if (int(row["panel"]), int(row["curve"])) in extra:
+                    added += 1
+                    continue
                 original = next(rows, None)
                 if original is None or any(row[k] != original[k] for k in fields):
                     raise ValueError(f"Replay changed event labels at seed {rec['seed']}")
@@ -174,19 +193,19 @@ def _write_labels(old, folder, plan, results, originals):
             count += 1
         if next(rows, None) is not None:
             raise ValueError(f"Missing replay events at {old}")
-    return count
+    return count, added
 
 
 def _publish(job, plan, results, dataset):
     old, dest, meta, source_hash = job
     with tempfile.TemporaryDirectory(prefix=".building-", dir=dest.parent) as tmp:
         folder = Path(tmp)
-        count = _write_labels(old, folder, plan, results, dest.parent.name == "test")
+        count, added = _write_labels(old, folder, plan, results, dest.parent.name == "test")
         if count != meta["written"]:
             raise ValueError(f"Unexpected number of plots at {old}")
         summary = gen.index_targets(folder)
         _check_masks(folder)
-        if any(summary[k] != meta[k] for k in ("events", "empty")):
+        if summary["events"] != meta["events"] + added or summary["empty"] != meta["empty"]:
             raise ValueError(f"Replay changed event counts at {old}")
         for name in ("failed.jsonl", "rgb.zip"):
             shutil.copyfile(old / name, folder / name)

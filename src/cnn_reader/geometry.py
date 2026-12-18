@@ -15,6 +15,7 @@ AREA_FIELDS = ("area_px2", "area_frac", "area_axes_frac")
 CORNERS = ("tl", "tr", "br", "bl")
 FLAGS = ("inside_image", "inside_box", "covered")
 VISIBILITY_POLICY = "opaque-blocks-v1"
+APPEARANCE_POLICY = "dsc-appearances-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,14 +108,35 @@ def _calibration(panel, line, boxes, width, height):
                   units["exo_up"], line["direction"])
 
 
+def includes_appearances(record):
+    """Some archives with per-view rows predate the explicit table selector."""
+    policy = record["image"].get("appearances")
+    table = record["image"].get("table")
+    if policy not in (None, APPEARANCE_POLICY) or table not in (None, "all", "measured"):
+        raise ValueError(f"Unknown appearance policy or table: {policy!r}, {table!r}")
+    if not policy:
+        if table == "all" or any(p.get("appearances") for p in [record, *record.get("panels", ())]):
+            raise ValueError(f"{record['path']}: missing appearance policy")
+        return False
+    return table != "measured"
+
+
 def events(record):
-    """Follow dscgen.labels.rows, including return branches but excluding axes without row output."""
+    """Follow the table order within each panel, with distinct identities for repeated views."""
+    include = includes_appearances(record)
     for panel in [record, *record.get("panels", [])]:
         boxes = {(p["axis"], p["name"].split("_")[1]): (p["x"], p["y"])
                  for p in panel["points"] if p["name"].startswith("box_")}
-        for curve in panel["curves"]:
+        extra = panel.get("appearances", ()) if include else ()
+        if extra:
+            ids = [(c["panel"], c["index"]) for c in [*panel["curves"], *extra]]
+            if (len(ids) != len(set(ids))
+                    or any(c["index"] < panel["n_curves"] for c in extra)):
+                raise ValueError(f"{record['path']}: invalid appearance labels")
+        for curve in [*panel["curves"], *extra]:
             for line in [curve, *curve["branches"]]:
-                if not panel["geometry"]["axes"][line["axis"]]["rows"]:
+                if (curve["index"] < panel.get("n_curves", len(panel["curves"]))
+                        and not panel["geometry"]["axes"][line["axis"]]["rows"]):
                     continue
                 calibration = _calibration(panel, line, boxes, record["image"]["W"], record["image"]["H"])
                 for event in line["events"]:

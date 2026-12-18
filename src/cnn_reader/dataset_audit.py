@@ -11,6 +11,7 @@ import numpy as np
 
 from .common import MAP_H, MAP_W, rgb_pixels
 from .corpus import IMAGE_SHAPE, GeometrySet
+from .geometry import includes_appearances
 from .geometry_reader import audit
 from .synthesis import FIXED, save_json, selection
 
@@ -71,19 +72,27 @@ def record_stats(record, counts, hist, plan):
     counts["warned"] += int(bool(record.get("layout_warnings")))
     counts["no_y_numbers"] += int("y-numbers" in keys)
     counts["uniform"] += int(record["image"].get("uniform", False))
+    include = includes_appearances(record)
     for panel in [record, *record.get("panels", [])]:
         counts["panels"] += 1
         lo, hi = plan["curves"]
         if not lo <= panel["n_curves"] <= hi or panel["n_curves"] != len(panel["curves"]):
             raise ValueError(f"Unexpected curve count at {record['seed']}")
         hist["curves_per_panel"][panel["n_curves"]] += 1
-        for curve in panel["curves"]:
+        extra = panel.get("appearances", ()) if include else ()
+        for curve in [*panel["curves"], *extra]:
+            appearance = curve["index"] >= panel["n_curves"]
             for line in [curve, *curve["branches"]]:
                 lo, hi = plan["events"]
+                if appearance:
+                    lo = 1  # a copied view can contain only part of the original recording
                 if not lo <= line["n_events"] <= hi or line["n_events"] != sum(e["drawn"] for e in line["events"]):
                     raise ValueError(f"Unexpected event count at {record['seed']}")
-                hist["events_per_branch"][line["n_events"]] += 1
-                if not panel["geometry"]["axes"][line["axis"]]["rows"]:
+                if appearance:
+                    counts["additional_events"] += line["n_events"]
+                else:
+                    hist["events_per_branch"][line["n_events"]] += 1
+                if not appearance and not panel["geometry"]["axes"][line["axis"]]["rows"]:
                     continue
                 for event in line["events"]:
                     if not event["drawn"]:

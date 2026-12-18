@@ -12,6 +12,7 @@ import zipfile
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -20,16 +21,18 @@ from filelock import FileLock
 from PIL import Image
 
 from .common import MAP_H, MAP_W, ROOT
-from .geometry import VISIBILITY_POLICY, check_original, iter_plots
+from .geometry import APPEARANCE_POLICY, VISIBILITY_POLICY, check_original, iter_plots
 
 sys.path.insert(0, str(ROOT / "dsc-read-bench"))
-from dscgen import MUTATORS, PlotFailed, load, make_plot
+from dscgen import MUTATORS, PlotFailed, labels, load, make_plot
+from dscgen.appearances import POLICY
 from dscgen.generate import versions
-from dscgen.labels import columns, record, rows
 
 FIXED = ("curve-count", "event-number")
 EXTRAS = tuple(k for k in MUTATORS if k not in FIXED)
-COLUMNS = columns(MUTATORS)
+COLUMNS = labels.columns(MUTATORS)
+record = partial(labels.record, include_appearances=True)
+rows = partial(labels.rows, include_appearances=True)
 FORMAT = 1
 
 
@@ -55,8 +58,10 @@ def render(job):
         scene = make_plot(BASE.only([*FIXED, *keys]), seed, strict=False)
         name = f"originals/{seed}{scene.image.ext}"
         rec = record(scene, name)
-        if rec["image"].get("visibility") != VISIBILITY_POLICY:
-            raise ValueError(f"Unexpected generator visibility policy at seed {seed}")
+        if (rec["image"].get("visibility") != VISIBILITY_POLICY
+                or rec["image"].get("appearances") != APPEARANCE_POLICY
+                or rec["image"].get("table") != "all"):
+            raise ValueError(f"Unexpected generator label policy at seed {seed}")
         table = rows(scene, name, COLUMNS)
     except PlotFailed as exc:
         return dict(seed=seed, keys=keys, error=str(exc))
@@ -130,7 +135,7 @@ def write_shard(dest, results, start, count):
 
 
 def prepare(folder, plan):
-    if len(MUTATORS) != 123 or len(EXTRAS) != 121:
+    if len(MUTATORS) != 123 or len(EXTRAS) != 121 or POLICY != APPEARANCE_POLICY:
         raise ValueError("Check pinned dscgen version and mutator registry")
     configure(plan)
     lo, hi = plan["extra_mutators"]
@@ -144,6 +149,7 @@ def prepare(folder, plan):
             raise ValueError("Invalid or overlapping seed ranges (including retry budgets)")
         spans.append((a, b))
     description = dict(format=FORMAT, plan=plan, fixed=list(FIXED), extras=list(EXTRAS), visibility=VISIBILITY_POLICY,
+                       appearances=APPEARANCE_POLICY,
                        versions=versions(), shape=[MAP_H * 4, MAP_W * 4, 3])
     folder.mkdir(exist_ok=True, parents=True)
     provenance = folder / "dataset.json"
