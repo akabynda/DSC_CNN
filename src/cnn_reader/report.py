@@ -185,8 +185,9 @@ def history(run):
         keys = ("epoch", "seconds", "loss", "val_loss", "f1", "boundary_pass", "dH_pass", "threshold")
         if "single_boundary_pass" in (rows.fieldnames or ()):
             keys += ("single_boundary_pass",)
-        # A validation set with no eligible events has undefined rates, stored as empty CSV cells.
-        return [{k: None if k.endswith("_pass") and row[k] == "" else float(row[k]) for k in keys}
+        # A replay can score only retained checkpoints. Missing measurements differ from zero.
+        return [{k: None if (k.endswith("_pass") or k in ("threshold", "f1")) and row[k] == "" else float(row[k])
+                 for k in keys}
                 for row in rows]
 
 
