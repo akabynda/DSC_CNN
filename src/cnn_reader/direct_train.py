@@ -51,7 +51,7 @@ def cache(plots):
 
 
 def run_epoch(net, scale, rgb, events, batch, training=None):
-    """Return mean batch loss terms and, during evaluation, detections at each image's local maxima."""
+    """Return mean batch loss terms and, during evaluation, detections meeting the score threshold."""
     net.train(training is not None)
     predictions, sums = [], {}
     order = torch.randperm(len(rgb)) if training else torch.arange(len(rgb))

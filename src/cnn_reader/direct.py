@@ -165,12 +165,11 @@ def direct_loss(output, truth):
 
 
 def predict(output, scale, threshold=MIN_SCORE):
-    """Decode local maxima using only model outputs and normalization learned from training images."""
+    """Decode every cell meeting the score threshold using training-set normalization."""
     m = output.detach().float()
     h, w = m.shape[-2:]
     score = m[:, 0].sigmoid()
-    maxima = F.max_pool2d(score[:, None], 3, stride=1, padding=1)[:, 0] == score
-    plot, row, col = torch.nonzero(maxima & (score >= threshold), as_tuple=True)
+    plot, row, col = torch.nonzero(score >= threshold, as_tuple=True)
     values = m[plot, :, row, col]
     kind = values[:, 3:6].argmax(1)
     center, a, b = (values[:, 6:9] * scale.temperature_sd + scale.temperature).unbind(1)

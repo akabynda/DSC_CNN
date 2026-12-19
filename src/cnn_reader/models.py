@@ -302,11 +302,10 @@ def match_centers(events, answers):
 
 
 def find_points(o, min_score=MIN_SCORE):
-    """The points on a map: cells scoring above min_score and no lower than their neighbors. Index tensors per point."""
+    """Return one point per cell scoring above min_score, in plot and row order."""
     m = o["map"].float()
     score = torch.sigmoid(m[:, 0])
-    top = F.max_pool2d(score[:, None], 3, stride=1, padding=1)[:, 0] == score
-    plot, row, col = torch.nonzero(top & (score > min_score), as_tuple=True)
+    plot, row, col = torch.nonzero(score > min_score, as_tuple=True)
     return {"plot": plot, "score": score[plot, row, col], **read_cells(m, plot, row, col)}
 
 
