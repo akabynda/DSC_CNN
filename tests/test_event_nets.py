@@ -125,7 +125,7 @@ def test_incomplete_coordinates_raise_instead_of_silently_training_on_zero(label
 def test_target_padding_follows_the_largest_plot(labels):
     one = labels[labels.plot_id == 0]
     d = pd.concat([labels, one, one], ignore_index=True).sort_values("plot_id", kind="stable")
-    # Separate all 15 points horizontally so each has a distinct local maximum.
+    # Give all 15 points distinct cells.
     positions = np.linspace(0.1, 0.9, 15)
     for column in ("peak_frac", "tg_frac"):
         present = d.loc[d.plot_id == 0, column].notna().to_numpy()
@@ -136,6 +136,17 @@ def test_target_padding_follows_the_largest_plot(labels):
     assert t["curve"][0].tolist() == one.curve.tolist() * 3
     assert models.event_targets(one)["present"].shape == (1, 5)
     assert np.bincount(map_readings(d)["plot"]).tolist() == [15, 1, 2]
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_adjacent_scores_return_one_point_per_eligible_cell(scale):
+    field = torch.zeros(2, 10 + TAG_SIZE, 96 * scale, 160 * scale)
+    field[:, 0] = -20
+    field[0, 0, :2, :2] = torch.tensor([[4., 3.], [2., 1.]])
+    field[1, 0, 0, 0] = 0
+    points = models.find_points({"map": field}, min_score=.5)
+    assert points["plot"].tolist() == [0] * 4
+    torch.testing.assert_close(points["score"], torch.tensor([4., 3., 2., 1.]).sigmoid())
 
 
 def test_heat_map_matches_dense_maximum_with_many_events_and_masked_slots():

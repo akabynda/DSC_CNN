@@ -158,7 +158,7 @@ def test_audit_partitions_and_reject_duplicate_pixels(corpus):
         check_split(corpus / "train", plan(), seen)
 
 
-def test_collision_and_local_suppression_counts():
+def test_collision_and_adjacent_cell_counts():
     assert density(np.array([.1, .1, .107, .3]), np.array([.5, .5, .5, .5])) == (1, 2)
 
 

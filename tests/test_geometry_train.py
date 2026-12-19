@@ -15,7 +15,7 @@ from .test_geometry import example
 
 
 class TinyMap(torch.nn.Module):
-    """One local maximum at x=0.35 and y=0.55 on a 4x4 map. Area worsens after each epoch."""
+    """One detection at x=0.35 and y=0.55 on a 4x4 map. Area worsens after each epoch."""
 
     def __init__(self, *, map_scale=1):
         super().__init__()

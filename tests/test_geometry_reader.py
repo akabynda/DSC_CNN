@@ -45,7 +45,7 @@ def test_calibrate_uses_detected_points_and_area_without_copying_truth():
         plots.append(make_plot(rec, [row]))
     t = {k: torch.from_numpy(v) for k, v in pad_targets(plots).items()}
     m = ideal_map(t)
-    m[1, 0, 95, 159] = 20  # extra local maximum far from either anchor
+    m[1, 0, 95, 159] = 20  # extra detection far from either anchor
     d = models.to_numpy_readings(models.find_points({"map": m}))
     d["boundaries"] = d["boundaries"][:, ::-1]
     d["log_area"][0] += np.log10(2)

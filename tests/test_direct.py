@@ -38,6 +38,15 @@ def ideal():
     return events, scale, target, m
 
 
+def test_adjacent_scores_decode_independently_including_threshold():
+    _, scale, _, m = ideal()
+    m[0, 0, 0, 0] = 0
+    m[0, 0, 1, 2] = 1
+    answers = d.predict(m, scale, threshold=.5)
+    assert answers[1].shape == (0, 9)
+    np.testing.assert_allclose(answers[0][:, d.SCORE], [.5, 1., 1 / (1 + np.exp(-1)), 1.])
+
+
 def test_direct_ideal_and_permuted_answers_have_same_loss_and_metrics():
     events, scale, target, m = ideal()
     assert d.direct_loss(m, target)[0].item() < .001

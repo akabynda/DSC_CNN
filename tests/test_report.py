@@ -115,6 +115,15 @@ def test_history_preserves_undefined_and_zero_boundary_rates(tmp_path, rates, pa
     assert row["dH_pass"] is None
 
 
+def test_history_keeps_losses_when_only_selected_weights_were_scored(tmp_path):
+    (tmp_path / "log.csv").write_text(
+        "epoch,seconds,loss,val_loss,f1,boundary_pass,dH_pass,threshold\n"
+        "1,80,2,3,,,,\n2,82,1,2,0,0,,.55\n")
+    first, selected = report.history(tmp_path)
+    assert first["val_loss"] == 3 and first["f1"] is first["threshold"] is None
+    assert selected["f1"] == 0 and selected["threshold"] == .55
+
+
 def test_report_rechecks_saved_per_plot_predictions(corpus, monkeypatch, tmp_path):
     monkeypatch.setattr(report, "DATA", tmp_path)
     run, out = tmp_path / "run", tmp_path / "report"
