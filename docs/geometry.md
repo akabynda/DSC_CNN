@@ -145,7 +145,8 @@ the generator may add rows. Source split hashes, versions and the replay code di
 The input is `1 − RGB / 255`. The default map is 160 × 96. With `--map-scale 2`,
 the final convolution learns four outputs per channel and cell. Pixel shuffle
 rearranges these into a 320 × 192 map with the same encoder and input resolution.
-Both heads score local maxima in a 3 × 3 neighborhood in their own grids.
+Both heads decode each cell independently. Every cell above the candidate score
+floor contributes a detection if its score meets the selected confidence threshold.
 Multiple anchors in one cell share one prediction. The audit
 counts excess anchors separately from cells with adjacent occupied neighbors.
 The heat target is the maximum of Gaussian responses with a width of one native

@@ -26,8 +26,8 @@ or different rates per curve use the [geometry reader](geometry.md).
 
 The network receives three channels of ink (`1 − RGB / 255`) at 384 × 640 pixels. A 96 × 160
 map predicts event scores, anchor positions, two boundary offsets in x and y, area, shape,
-vertical direction and an eight-value tag. Local score maxima identify peaks and glass
-transition midpoints. Average-linkage clustering groups events on the same plot at a
+vertical direction and an eight-value tag. Each cell that passes the score cutoff
+identifies a peak or glass transition midpoint. Average-linkage clustering groups events on the same plot at a
 squared tag distance of 1.
 
 Each boundary position is the center of the anchor cell plus 0.1 times its predicted
