@@ -104,6 +104,8 @@ def assert_same(a, b):
 
 
 def test_cpu_resume_recovers_entire_epoch_and_evaluates_best_once(trial, tmp_path, monkeypatch):
+    # Compare replay states exactly without oneDNN's variable CPU reduction order.
+    monkeypatch.setattr(torch.backends.mkldnn, "enabled", False)
     args = trainer.parse_args(["--name", "full", "--epochs", "5", "--batch", "2"])
     expected = trainer.train(args, device="cpu")
     assert expected["epoch"] == 1 and expected["threshold"] == 0.05
