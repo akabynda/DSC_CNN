@@ -178,7 +178,15 @@ RGB inputs as lossless WebP and draws predictions separately.
 
 From the repository root, run `node experiment-viewer/tools/check.js` to verify
 the offline loader, packed scores, figure links, interface actions and CSV
-values with Node.js 22 or later. The optional [packer](tools/pack.py) converts a study export
+values with Node.js 22 or later.
+
+For an optional browser check, run `node experiment-viewer/tools/check-browser.js`
+with Chrome installed and the `playwright` package available to Node. It opens
+the local `index.html` without a server or network, checks mouse and touch
+interactions, and reads back a downloaded scores CSV. These developer tools
+are not needed to view the results.
+
+The optional [packer](tools/pack.py) converts a study export
 with `review/validation.js`, `centers/results/images.json` and the matching
 `centers/results/images/*.png` files. It checks the fixed validation manifest
 and every decoded pixel. The shipped viewer already contains the packed data.
