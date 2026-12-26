@@ -14,8 +14,17 @@ The [visual targets](docs/geometry.md#event-appearances) include visible repeats
 in zooms and insets, plus the events on calculated curves. The generator stores
 their source links in `plots.jsonl` for separate interpretation and evaluation.
 
+## Explore the experiments
+
+The [experiment viewer](experiment-viewer/README.md) compares PointNet runs on
+1,000 synthetic validation plots. Download and extract the repository, then
+open [experiment-viewer/index.html](experiment-viewer/index.html) in a browser.
+Keep the accompanying folders together. The viewer works offline without
+Python, a GPU or a separate dataset download.
+
 | Path | Contents |
 | --- | --- |
+| [experiment-viewer/](experiment-viewer/) | Interactive validation results, figure overlays and CSV exports |
 | [src/cnn_reader/](src/cnn_reader/) | Readers, PointNet, training, metrics and statistical analysis |
 | [tests/](tests/) | Offline checks with synthetic fixtures |
 | [experiments/](experiments/) | Sampling plans for the geometry experiment and visual pilot |
