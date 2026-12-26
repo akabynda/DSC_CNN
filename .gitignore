@@ -10,6 +10,7 @@ __pycache__/
 /runs/
 /reports/
 *.html
+!/experiment-viewer/index.html
 *.htm
 *.log
 *.egg-info/

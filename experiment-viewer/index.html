@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reading DSC curves with PointNet · Experiment viewer</title>
+<link rel="stylesheet" href="assets/style.css">
+<script defer src="data/validation.js"></script>
+<script defer src="assets/load.js"></script>
+</head>
+<body>
+<header><div class="page bar">
+<div class="brand"><svg viewBox="0 0 42 30" aria-hidden="true"><path d="M1 22H10Q14 22 17 10T23 14Q26 23 30 22H41" fill="none" stroke="currentColor" stroke-width="2.7"/><circle cx="19.8" cy="5" r="3.5" fill="currentColor"/></svg>PointNet <span>DSC</span></div>
+<nav id="nav" aria-label="Sections"><button data-nav="study">Study guide</button><button data-nav="overview">Compare</button><button data-nav="figure">Figures</button><button data-nav="rules">Filters</button><button data-nav="curves">Thresholds &amp; tolerance</button></nav>
+</div></header>
+<main id="lab" class="page">
+<noscript>Enable JavaScript to compare the saved results offline.</noscript>
+<p id="loading" role="status">Loading the synthetic validation results…</p>
+<div id="ready" hidden>
+<section id="study" aria-label="Study guide">
+<div class="opening">
+<div class="intro">
+<h1>Reading DSC curves<br> with PointNet</h1>
+<p>How accurately can PointNet locate peaks, glass transitions and their boundaries in differential scanning calorimetry (DSC) plots?</p>
+<div class="scope"><span><strong>1,000</strong> synthetic plots</span><span><strong>17,264</strong> visible centers</span><span><strong>16,606</strong> boundary pairs</span></div>
+<div class="actions"><button id="explore" class="primary">Compare models <span aria-hidden="true">→</span></button><button id="inspect">Inspect this event</button></div>
+</div>
+<figure class="specimen" aria-labelledby="sampleTitle">
+<div class="spread"><div id="sampleTitle">Figure 313 · Event 3</div>
+<div class="segmented" role="group" aria-label="Boundary model"><button id="sampleA" aria-pressed="true">Direct + Mean</button><button id="sampleB" aria-pressed="false">Refined + Max</button></div></div>
+<svg id="sampleGraphic" viewBox="0 0 450 235" role="img" aria-label="Crop of synthetic DSC plot with the reference and predicted center and boundaries">
+<image href="figures/510000404.webp" x="-165" y="-29" width="640" height="384"/>
+<g id="samplePoints"></g>
+</svg>
+<div class="sampleLegend"><span><i class="refKey"></i>Reference</span><span><i class="okKey"></i>Within ±4 px</span><span><i class="offKey"></i>Outside ±4 px</span></div>
+<figcaption id="sampleText" aria-live="polite"></figcaption>
+<p id="sampleMethod"></p>
+</figure>
+</div>
+<div class="guideHead"><h2>Five questions behind the model</h2>
+<p>Select a question to compare two methods on the same validation plots.</p></div>
+<div class="studyList" id="studyList"></div>
+<div class="readout"><h2>How to read the scores</h2>
+<div><h3>Center F1</h3><p>Each prediction can match one visible center within ±4 pixels on each axis of a 640 × 384 image. F1 balances missed events and false detections. Location is scored independently of the event type.</p></div>
+<div><h3>Full pairs</h3><p>After a center match, both boundaries must pass the same tolerance in either order. The denominator includes missed centers. A single visible boundary is scored separately.</p></div>
+<div><h3>Scope</h3><p>These are validation results from one training seed per setup. A synthetic benchmark measures performance on generated plots. Transfer to real articles needs a separate evaluation.</p></div></div>
+</section>
+<section id="overview" hidden>
+<div class="topline"><h2 class="big">Compare experiments</h2>
+<div class="meta">1,000 synthetic plots at 640 × 384 px · ±4 px per axis<br>17,264 visible centers · 16,606 full pairs · One training seed</div></div>
+<p class="leadText">Choose two methods or a preset. Changes show B minus A, with rates in percentage points (pp).</p>
+<div class="picks">
+<label class="sel"><span class="letter a">A</span><select id="sideA" aria-label="Method A"></select></label>
+<button id="swap" title="Swap methods" aria-label="Swap methods">⇄</button>
+<label class="sel"><span class="letter b">B</span><select id="sideB" aria-label="Method B"></select></label>
+<label class="cut">Cutoffs for stage 2 only<select id="mode"><option value="selected">Selected cutoff per method</option><option value="fixed">Shared cutoff · 0.45</option><option value="aligned">Shared cutoff · 0.40</option></select></label>
+</div>
+<div class="presets" id="scalePresets"></div>
+<details><summary>Compare data reuse at 80,000 presentations</summary><div class="presets"><button data-preset="topReuse">Control vs. top alternative</button><button data-preset="hybrid">10k × 8 vs. 40k × 2</button><button data-preset="fresh">10k × 8 vs. 80k × 1</button><button data-preset="hybridFresh">40k × 2 vs. 80k × 1</button></div></details>
+<details><summary>Compare boundary methods from stage 3</summary><div class="presets"><button data-preset="baseline">Control vs. top result</button><button data-preset="directLoss">Mean → Max</button><button data-preset="meanRefine">Refinement · Mean</button><button data-preset="maxRefine">Refinement · Max</button><button data-preset="refinedLoss">Mean → Max after refinement</button><button data-preset="sameMean">Same weights · Mean</button><button data-preset="sameMax">Same weights · Max</button></div></details>
+<details><summary>Compare filters from stage 2</summary><div class="presets"><button data-preset="selection">Unfiltered vs. selected at 0.40</button><button data-preset="links4">Learned groups · 4 px</button><button data-preset="links8">Learned groups · 8 px</button><button data-preset="rescore">Score adjustment</button><button data-preset="stack">Adjusted scores + grouping</button><button data-preset="combinedLearned">Compare learned filters</button><button id="tieExample">Exact score tie</button></div></details>
+<details><summary>Original detector and individual changes</summary><div class="presets"><button data-preset="parents">Two CNNs → combined</button><button data-preset="failed">Three responses per cell</button><button id="groupingExample">Inspect curve groups</button><button data-preset="effect">Isolate the filter</button><button data-preset="choice">Highest score vs. shape</button><button data-preset="width">4 px vs. 8 px</button></div></details>
+<div class="spread" id="pairHead"><strong id="pairNames"></strong><button id="viewBoth" class="primary">Compare on a figure →</button></div>
+<div class="two methodText"><div><b>A</b> <span id="methodA"></span></div><div><b>B</b> <span id="methodB"></span></div></div>
+<div id="stats"></div><div class="context" id="context"></div>
+<details class="scoreGuide"><summary>What counts as a success?</summary>
+<div class="two"><div><h3>Center detection</h3><p>One response matches at most one visible center within ±4 px on each axis. A single correct location counts even if the event type differs. Unmatched responses count as extras, except where the visibility mask excludes them. Center F1 is twice the matches divided by the sum of visible centers and eligible responses.</p></div>
+<div><h3>Boundaries</h3><p>Both endpoints must be within ±4 px on both axes in the same assignment. Their order can be reversed. Missing a center also loses its pair. The denominator is 16,606 full pairs. Another 605 events have one visible boundary, and 53 have none.</p></div>
+<div><h3>Close peaks and links</h3><p>Of 140 pairs on different curves in the same or adjacent map cells, how many have two distinct matches? Link F1 measures whether pairs of matched events are correctly assigned to the same curve.</p></div>
+<div><h3>Gains and losses</h3><p>Gains count individual references that only B gets right. Losses count those that only A gets right. The two counts can be large even when their net difference is small. A lower number of extras is better.</p></div></div></details>
+<div class="panel">
+<div class="spread"><h2>4b · Scaling the training set</h2><p id="scaleStatus" class="hint"></p></div>
+<p class="hint">The horizontal axis shows unique training plots. Each step doubles both the plot count and scheduled updates. All runs use two passes and a 0.40 cutoff.</p>
+<div class="two" id="scaleGraphs"></div>
+<details><summary>All measurements by training set size</summary>
+<div class="scroll" id="scaling"></div>
+<p class="hint">Fit time covers both networks and validation. Close counts pairs with both peaks found among 140 close pairs.</p></details>
+<details><summary>Checkpoints and matching</summary><p>Each specialist was evaluated every quarter epoch. Checkpoints show the number of images seen at the earliest minimum validation loss. The 40k × 2 row uses the selected hybrid weights. All larger models started from the same initial weights. Gains and losses compare each row with the preceding size.</p><div class="scroll" id="scaleDetail"></div></details>
+</div>
+<div class="panel">
+<div class="spread"><h2>4a · Reuse of training images</h2><p class="hint">Ranked by validation center F1, then by full pairs. Each specialist receives 80,000 image presentations.</p></div>
+<div class="scroll" id="reuse"></div>
+<p class="hint">All three use the same 0.40 cutoff. Pair rate includes missed centers. Given center uses matched centers with two visible endpoints. Close counts pairs with both peaks found among 140 close pairs.</p>
+<p class="hint">Compare the control with the hybrid on figure 361 &nbsp; <a href="#repeat/hybrid/510000477/selected/e2/40/8/0/figure/all/1100">Pair gained</a> &nbsp; · &nbsp; <a href="#repeat/hybrid/510000477/selected/e1/40/8/0/figure/all/1100">Pair lost</a> &nbsp; · &nbsp; <a href="#repeat/hybrid/510000621/selected/p0/40/8/0/figure/all/1110">Two peaks in one reference cell · figure 474</a> &nbsp; · &nbsp; <a href="#repeat/hybrid/510000848/selected/p0/40/8/0/figure/all/1110">One peak missed · figure 638</a></p>
+<details><summary>Training budget and checkpoints</summary><p>The 10k × 8 control uses the stage 3 Refined + Max weights. The two new models share their first 40,000 examples in identical order. The hybrid method revisits the first four blocks. The single pass continues with four new blocks. Checkpoints show the number of images seen when validation loss was lowest, checked every 10,000 images. Each specialist had 6,672 attempted updates. Fit minutes sum both networks and include validation. Training for the hybrid method overlapped with CPU rendering. Each configuration ran once. Validation losses differed even before the two new training schedules diverged.</p><div class="scroll" id="reuseDetails"></div></details>
+</div>
+<div class="panel">
+<div class="spread"><h2>3 · Boundary localization</h2><p class="hint">Ranked by correct full pairs, then by center F1. All four use 0.40.</p></div>
+<div class="scroll" id="boundaries"></div>
+<p class="hint" id="corrections"></p>
+<p class="hint">Inspect a local correction with Max on the same weights &nbsp; <a href="#before_max/refined_max/510000299/selected/e2/40/8/0/figure/all/1100">Pair recovered · figure 234</a> &nbsp; · &nbsp; <a href="#before_max/refined_max/510000559/selected/e3/40/8/0/figure/all/1100">Pair lost · figure 428</a></p>
+<details><summary>How to read the boundary results</summary><p>Each of the 16,606 reference events with a visible center and two visible endpoints counts once. A missing center fails the pair. Both endpoints must be within ±4 px on each axis in the same assignment. Their order is interchangeable. “Given center” uses the events each method matched. “Shared” uses the same reference events matched by all four methods.</p><p>Direct predicts both endpoints in one pass. Refined adds a learned correction from an 11 × 11 feature window around each prediction. Mean averages four Smooth L1 losses using coordinate errors in image fractions scaled by 110 for X and 100 for Y. Max applies Smooth L1 to the largest absolute coordinate error in pixels divided by four. Both the scaling and the aggregation change. With one visible boundary, the prediction with the smaller mean scaled Smooth L1 is checked against the pixel tolerance. The “Same weights” controls compare the initial and corrected coordinates from a single trained model. The center answers stay identical. Only the four final methods receive ranks.</p><p>For individual examples, open Figures and choose “More correct pairs in B” or “Fewer correct pairs in B”. Use the event list to inspect both endpoints.</p></details>
+</div>
+<div class="panel board">
+<div class="spread"><h2>All comparisons</h2><p class="hint">Choose A and B in any row. Changes above are B minus A.</p></div>
+<div class="scroll"><table class="matrix"><thead><tr><th>Compare</th><th>Method</th><th>Cutoff</th><th>Center F1</th><th>Full pairs</th><th>Extras</th><th>Both peaks</th><th>Split groups</th><th>Link F1</th><th>Stage rule</th></tr></thead><tbody id="matrix"></tbody></table></div>
+<div class="footnote"><p><b>Both peaks</b> counts both positions found among 140 close peak pairs on different curves. <b>Split groups</b> additionally requires two predicted peaks in different predicted groups. One answer can earn only one match.</p>
+<details><summary>How the stage rules work</summary><p>Stage 4a ranks center F1 and uses correct pairs to break a tie. Stage 4b uses two passes at each training set size. Stage 3 ranks full pairs at the locked cutoff. The following selection rules concern earlier stages. Each detection change must improve center F1 and preserve or increase the number of correct full pairs. Each single change is compared with the original PointNet. Learned links use higher link F1. The combined detector is compared with full background and separate CNNs independently. The four original filters are compared with the unfiltered combination. The learned grouping trial uses link F1 against the unfiltered combination. With confidence selection, its controls use the same distance (4 or 8 px) on the original combination. The adjusted score is compared with the original score on exactly the same CNN weights. Each row for original scores with within-curve selection uses the same distance on the unmodified combination as its control. Adjusted scores with confidence selection use their unadjusted counterpart at the same distance. The additional combinations are exploratory. The four score and shape filters also have a separate pass or fail check against the unfiltered detector at 0.45. They are diagnostic at a shared 0.40. Both shared cutoffs are diagnostic for learned filters. The six original runs keep their validation-selected cutoffs. The selected rule uses the original tag groups and the maximum score. Shape resolves only exact ties. A shared cutoff of 0.45 is a diagnostic for this rule. The scoring tolerance stays at ±4 px per axis.</p></details></div>
+</div>
+<details class="panel secondary"><summary>Curve assignment on centers both methods found</summary><p>Only references matched by both A and B on each image enter this table. It compares curve assignments on the same events. In the main table each method is evaluated on all its own matches.</p><div id="common" class="scroll"></div></details>
+<details class="panel secondary" id="ties"><summary>When top scores are exactly equal</summary><p>Only highest-scoring responses can win. For an exact tie, select the uppermost upward peak, the lowest downward peak or the Tg nearest the group's median X. If still tied, retain the first row in map order. The table shows the change at the cutoff displayed above. Equal rounded scores alone do not count.</p><div id="tieTable" class="scroll"></div></details>
+<details class="panel secondary" id="more"><summary>Coverage, curve links, training cost and model details</summary><div id="technical" class="scroll"></div><div id="notes" class="two"></div></details>
+</section>
+<section id="figure" hidden>
+<div class="topline"><h2 class="big">Inspect a figure</h2><div class="switches"><button id="findA">Change models</button><button id="copy" title="Append the copied fragment to index.html to open this view">Copy view ID</button></div></div>
+<div class="panel">
+<div class="bar navigator">
+<select id="subset" aria-label="Show only"><option value="all">All figures</option><option value="close">Close peaks on different curves</option><option value="newSplit">Both find two, only B separates them</option><option value="split">B finds two in different groups</option><option value="same">Two peaks in one cell</option><option value="branches">Nearby Tg across branches</option><option value="closePlus">B alone finds both peaks</option><option value="closeMinus">A alone finds both peaks</option><option value="fewer">Fewer extras, every hit retained</option><option value="gain">More centers found by B</option><option value="loss">Fewer centers found by B</option><option value="pairPlus">More correct pairs in B</option><option value="pairMinus">Fewer correct pairs in B</option><option value="different">Score vs. shape on the combined detector</option><option value="empty">No visible events</option></select>
+<button id="prev" title="Previous figure" aria-label="Previous figure">←</button><button id="next" title="Next figure" aria-label="Next figure">→</button>
+<label>Figure <input id="number" type="number" min="1" max="1000"></label>
+<span id="count" class="hint"></span><select id="zoom" aria-label="Shared zoom"></select><button id="reset">Full view</button>
+</div>
+<div class="switches checks"><label><input id="overlay" type="checkbox" checked> Marks</label><label><input id="ends" type="checkbox" checked> Boundaries</label><label><input id="groups" type="checkbox"> Curve IDs</label><label><input id="hidden" type="checkbox"> Hidden</label><span id="seed" class="hint"></span></div>
+<div class="legend"><span><b class="target">□</b> Reference</span><span><b class="found">○</b> Match</span><span><b class="lost">◇</b> Miss</span><span><b class="extra">×</b> Extra</span><span>+ Ignored</span><span>Small symbols mark endpoints. Tolerance is ±4 px per axis. Click a center to inspect it.</span></div>
+<p id="subsetNote" class="hint" hidden></p>
+<p id="empty" hidden>No figures meet this condition. Change the subset or comparison.</p>
+<div id="figurebody">
+<div class="two views">
+<article><div class="pictureTitle"><span class="letter a">A</span><h3 id="titleA"></h3></div><div class="picture"><img id="imageA" alt="DSC figure for method A"><svg id="svgA" viewBox="0 0 640 384"></svg></div><p id="captionA"></p></article>
+<article><div class="pictureTitle"><span class="letter b">B</span><h3 id="titleB"></h3></div><div class="picture"><img id="imageB" alt="DSC figure for method B"><svg id="svgB" viewBox="0 0 640 384"></svg></div><p id="captionB"></p></article>
+</div>
+<div id="figChange" class="context"></div>
+<details id="scoreChanges" hidden><summary>Inspect original and adjusted scores for this figure</summary><p class="hint" id="scoreHint"></p><div class="scroll events" id="adjustTable"></div></details>
+<p class="hint">Select an event to zoom. Each center entry gives the predicted type, confidence and curve group. Ends shows the number of visible boundaries. The error is the largest coordinate difference for the best assignment.</p>
+<div class="scroll events"><table><thead><tr><th>Event</th><th>Curve</th><th>Reference x, y</th><th>Ends</th><th>A · center</th><th>A · ends</th><th>B · center</th><th>B · ends</th></tr></thead><tbody id="events"></tbody></table></div>
+</div>
+</div></section>
+<section id="rules" hidden>
+<div class="topline"><h2 class="big">Which candidate stays?</h2><div class="switches" id="examples"></div></div>
+<div class="panel">
+<p>Keep responses at or above the selected cutoff. Group them by predicted curve and event type. In each small group, every two centers must be within the chosen distance on both axes. Predictions in different predicted curve groups never compete.</p>
+<div class="two guide"><div><h3><span class="letter a">1</span> Highest score</h3><p>Keep the response with the largest network score. The score is the cell’s center output after a sigmoid, between 0 and 1. Its height on the plot does not enter this choice.</p></div>
+<div><h3><span class="letter b">2</span> Peak extreme or Tg median</h3><p>For an upward peak keep the topmost response. For a downward peak keep the bottommost. For Tg keep the response nearest the median X. Higher score breaks a tie.</p></div></div>
+<p class="hint">Both keep the entire selected response, including its predicted boundaries and area when applicable. The shape rule uses predicted direction and coordinates. It does not retrace the line or average the candidates.</p>
+<div class="bar rulebar"><label>Grouping <select id="radius"><option value="4">4 px</option><option value="8">8 px</option></select></label><label>Cutoff <select id="groupQ"><option value="40">0.40</option><option value="45">0.45</option></select></label><select id="group" aria-label="Candidate group in the current figure"></select><button id="different">Next disagreement →</button></div>
+<div id="groupNote"></div>
+<div class="example" id="example"><div class="picture"><img id="crop" alt="Enlarged image of the selected group"><svg id="marks" viewBox="0 0 640 384"></svg></div>
+<div><h3 id="reason"></h3><p class="hint" id="origin"></p><div class="scroll"><table><thead><tr><th>Candidate</th><th>Score</th><th>X</th><th>Y</th><th>Score rule</th><th>Shape rule</th><th>Break ties by shape</th></tr></thead><tbody id="options"></tbody></table></div><p id="explain"></p><button id="applyRules">See both choices on this figure ↑</button></div></div>
+</div></section>
+<section id="curves" hidden>
+<div class="topline"><h2 class="big">Confidence and localization</h2></div>
+<div class="panel">
+<p class="leadText">Explore all validation plots at different cutoffs and tolerances. The figures and main comparison keep their saved cutoffs and ±4 px.</p>
+<div id="curveNames" class="legend"></div>
+<div class="two chartbox">
+<div><h3>Confidence cutoff <output for="q" id="qVal"></output></h3><svg id="qGraph" viewBox="0 0 500 226" role="img" aria-label="Center F1 by confidence cutoff"></svg><input type="range" min="0" max="18" value="7" id="q" aria-label="Confidence cutoff"><p>One cutoff applies to peaks and glass transitions. Stages 3, 4a and 4b use 0.40, even if a different cutoff scores higher here.</p></div>
+<div><h3>Coordinate tolerance <output for="tol" id="tVal"></output></h3><svg id="tGraph" viewBox="0 0 500 226" role="img" aria-label="Center F1 by coordinate tolerance in pixels"></svg><input type="range" min="0" max="32" value="16" id="tol" aria-label="Coordinate tolerance in pixels"><p>Centers are matched again at each tolerance. Both endpoints must fit in one assignment. AUC is the normalized area over 0–8 px.</p></div></div>
+<h3>Selected cutoff at ±4 px</h3><div class="scroll" id="cutTable"></div><h3>Selected tolerance at the saved model cutoffs</h3><div class="scroll" id="tolTable"></div>
+</div></section>
+<footer>1,000 synthetic validation images · One training seed · Validation scores only
+<span>Download CSV &nbsp; <a href="#" data-download="scores">Scores</a> · <a href="#" data-download="thresholds">Cutoffs</a> · <a href="#" data-download="tolerances">Tolerances</a></span></footer>
+</div></main>
+</body></html>
